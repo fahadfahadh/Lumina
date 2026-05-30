@@ -1,0 +1,78 @@
+name: ai_photo_gallery
+description: "An offline AI-powered photo gallery with semantic image search using MobileCLIP and ObjectBox."
+publish_to: 'none'
+
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.5.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+  # ── UI & Navigation ──────────────────────────────────────────────────────
+  cupertino_icons: ^1.0.8
+  go_router: ^14.6.2
+  google_fonts: ^6.2.1
+  shimmer: ^3.0.0
+  animations: ^2.0.11
+
+  # ── State Management ─────────────────────────────────────────────────────
+  flutter_bloc: ^8.1.6
+  bloc: ^8.1.4
+  flutter_riverpod: ^2.6.1
+  riverpod: ^2.6.1
+  equatable: ^2.0.5
+
+  # ── Photo Access ─────────────────────────────────────────────────────────
+  photo_manager: ^3.6.3
+  permission_handler: ^11.3.1
+
+  # ── AI / ML ──────────────────────────────────────────────────────────────
+  tflite_flutter: ^0.12.1
+
+  # ── Vector Database ───────────────────────────────────────────────────────
+  objectbox: ^4.0.3
+  objectbox_flutter_libs: ^4.0.3
+
+  # ── Local Storage / Metadata ──────────────────────────────────────────────
+  path_provider: ^2.1.5
+  hive_flutter: ^1.1.0               # lightweight KV for app settings
+
+  # ── EXIF & Image Processing ───────────────────────────────────────────────
+  exif: ^3.3.0
+  image: ^4.2.0                      # resize in isolate
+
+  # ── Sharing ───────────────────────────────────────────────────────────────
+  share_plus: ^10.1.4
+
+  # ── Utilities ─────────────────────────────────────────────────────────────
+  intl: ^0.19.0
+  collection: ^1.19.1
+  logger: ^2.5.0
+  photo_manager_image_provider: ^2.2.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+  build_runner: '>=2.4.13 <2.5.0'
+  objectbox_generator: ^4.0.3
+  flutter_launcher_icons: ^0.14.4
+
+dependency_overrides:
+  build_runner: 2.4.13
+
+flutter_launcher_icons:
+  android: true
+  ios: false
+  image_path: "assets/app_icon.png"
+  min_sdk_android: 21
+
+flutter:
+  uses-material-design: true
+
+  assets:
+    - assets/models/
+    - assets/tokenizer/

@@ -1,0 +1,96 @@
+{
+  "_note1": "KEEP THIS FILE! Check it into a version control system (VCS) like git.",
+  "_note2": "ObjectBox manages crucial IDs for your object model. See docs for details.",
+  "_note3": "If you have VCS merge conflicts, you must resolve them according to ObjectBox docs.",
+  "entities": [
+    {
+      "id": "1:6136084739168168359",
+      "lastPropertyId": "13:1150535692403451862",
+      "name": "IndexedPhoto",
+      "properties": [
+        {
+          "id": "1:656878947402603352",
+          "name": "id",
+          "type": 6,
+          "flags": 1
+        },
+        {
+          "id": "2:3619853308444874413",
+          "name": "assetId",
+          "type": 9,
+          "flags": 2048,
+          "indexId": "1:1528043054189621226"
+        },
+        {
+          "id": "3:2289696488275571058",
+          "name": "filePath",
+          "type": 9
+        },
+        {
+          "id": "4:1955395778081178473",
+          "name": "albumName",
+          "type": 9
+        },
+        {
+          "id": "5:3187806820612987930",
+          "name": "date",
+          "type": 10
+        },
+        {
+          "id": "6:8837203585484066717",
+          "name": "widthPx",
+          "type": 6
+        },
+        {
+          "id": "7:2076975479183066347",
+          "name": "heightPx",
+          "type": 6
+        },
+        {
+          "id": "8:3692744533107288487",
+          "name": "exifJson",
+          "type": 9
+        },
+        {
+          "id": "9:4526493855964472480",
+          "name": "hasOcrText",
+          "type": 1
+        },
+        {
+          "id": "10:825447227523894145",
+          "name": "ocrText",
+          "type": 9
+        },
+        {
+          "id": "11:7287846089591253709",
+          "name": "embedding",
+          "type": 28,
+          "flags": 8,
+          "indexId": "2:3982155951089203360"
+        },
+        {
+          "id": "12:2135570045905605907",
+          "name": "fileName",
+          "type": 9
+        },
+        {
+          "id": "13:1150535692403451862",
+          "name": "embeddingVersion",
+          "type": 6
+        }
+      ],
+      "relations": []
+    }
+  ],
+  "lastEntityId": "1:6136084739168168359",
+  "lastIndexId": "2:3982155951089203360",
+  "lastRelationId": "0:0",
+  "lastSequenceId": "0:0",
+  "modelVersion": 5,
+  "modelVersionParserMinimum": 5,
+  "retiredEntityUids": [],
+  "retiredIndexUids": [],
+  "retiredPropertyUids": [],
+  "retiredRelationUids": [],
+  "version": 1
+}
