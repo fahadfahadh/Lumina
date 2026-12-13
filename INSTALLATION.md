@@ -32,8 +32,8 @@ Run the commands below in order from your projects folder:
 ### 1. Clone the repository
 
 ```powershell
-git clone https://github.com/fahadfahadh/Photo-ai-search.git
-cd Photo-ai-search
+git clone https://github.com/fahadfahadh/Lumina.git
+cd Lumina
 ```
 
 ### 2. Load toolchain environment (if using local bundled SDKs)
@@ -109,8 +109,8 @@ flutter test
 
 ```bash
 # 1. Clone & enter repo
-git clone https://github.com/fahadfahadh/Photo-ai-search.git
-cd Photo-ai-search
+git clone https://github.com/fahadfahadh/Lumina.git
+cd Lumina
 
 # 2. Download CLIP ViT-B/32 INT8 ONNX models
 mkdir -p assets/models rust/vendor
