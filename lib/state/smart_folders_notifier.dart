@@ -72,6 +72,7 @@ const List<SmartFolderPreset> defaultSmartFolderPresets = [
 
 class SmartFoldersState {
   final List<SmartFolderRecord> folders;
+  final Map<String, SmartFolderRecord> byId;
   final bool isLoading;
   final bool isFormatting;
   final String? lastFormatSummary;
@@ -79,28 +80,32 @@ class SmartFoldersState {
 
   const SmartFoldersState({
     this.folders = const [],
+    this.byId = const {},
     this.isLoading = false,
     this.isFormatting = false,
     this.lastFormatSummary,
     this.error,
   });
 
-  SmartFolderRecord? findById(String id) {
-    for (final f in folders) {
-      if (f.folderId == id) return f;
-    }
-    return null;
-  }
+  SmartFolderRecord? findById(String id) => byId[id];
+
+  static Map<String, SmartFolderRecord> buildIndex(
+    List<SmartFolderRecord> folders,
+  ) =>
+      {for (final f in folders) f.folderId: f};
 
   SmartFoldersState copyWith({
     List<SmartFolderRecord>? folders,
+    Map<String, SmartFolderRecord>? byId,
     bool? isLoading,
     bool? isFormatting,
     String? lastFormatSummary,
     String? error,
   }) {
+    final nextFolders = folders ?? this.folders;
     return SmartFoldersState(
-      folders: folders ?? this.folders,
+      folders: nextFolders,
+      byId: byId ?? (folders != null ? buildIndex(nextFolders) : this.byId),
       isLoading: isLoading ?? this.isLoading,
       isFormatting: isFormatting ?? this.isFormatting,
       lastFormatSummary: lastFormatSummary ?? this.lastFormatSummary,
@@ -291,7 +296,11 @@ class SmartFoldersNotifier extends Notifier<SmartFoldersState> {
       folderId: folderId,
       isManual: isManual,
     );
-    await ref.read(galleryProvider.notifier).refreshIndexSnapshot();
+    ref.read(galleryProvider.notifier).updatePhotoFoldersInMemory(
+          mediaIds,
+          folderId,
+          isManual: isManual,
+        );
   }
 }
 

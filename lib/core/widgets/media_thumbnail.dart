@@ -26,6 +26,7 @@ class MediaThumbnail extends StatefulWidget {
 class _MediaThumbnailState extends State<MediaThumbnail> {
   Uint8List? _bytes;
   bool _loading = true;
+  ThumbnailLoadToken? _token;
 
   @override
   void initState() {
@@ -42,12 +43,21 @@ class _MediaThumbnailState extends State<MediaThumbnail> {
     }
   }
 
+  @override
+  void dispose() {
+    _token?.cancel();
+    _token = null;
+    super.dispose();
+  }
+
   Future<void> _resolve() async {
+    _token?.cancel();
     final immediate = ThumbnailMemoryCache.instance.getCached(
       widget.asset.id,
       widget.sizePx,
     );
     if (immediate != null) {
+      _token = null;
       if (mounted) {
         setState(() {
           _bytes = immediate;
@@ -56,6 +66,9 @@ class _MediaThumbnailState extends State<MediaThumbnail> {
       }
       return;
     }
+
+    final token = ThumbnailLoadToken();
+    _token = token;
 
     if (mounted) {
       setState(() {
@@ -67,8 +80,9 @@ class _MediaThumbnailState extends State<MediaThumbnail> {
     final data = await ThumbnailMemoryCache.instance.loadThumbnail(
       widget.asset,
       size: widget.sizePx,
+      token: token,
     );
-    if (!mounted) return;
+    if (!mounted || token.isCancelled || _token != token) return;
     setState(() {
       _bytes = data;
       _loading = false;

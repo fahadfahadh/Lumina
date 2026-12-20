@@ -1,9 +1,12 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:photo_manager/photo_manager.dart';
+import '../core/performance/ui_interaction_gate.dart';
 import '../data/lancedb/lancedb_repository.dart';
 import 'app_providers.dart';
 import 'gallery_notifier.dart';
+import 'insights_notifier.dart';
+import 'people_notifier.dart';
 import 'smart_folders_notifier.dart';
 
 enum IndexingPhase {
@@ -83,10 +86,18 @@ class IndexingState {
   }
 }
 
-/// Incremental, zero-copy CLIP ViT-B/32 background indexing controller.
-/// Processes photos sequentially from 320x320 MediaStore thumbnails with frame yields.
+/// Pipelined, batched zero-copy CLIP ViT-B/32 background indexing controller.
+/// - Prefetches next batch of 256×256 JPEG thumbnails while ONNX embeds the current batch of 8.
+/// - Uses native Rust `rayon` preprocessing + dynamic batched ONNX Runtime inference.
+/// - Flushes LanceDB every 64 photos with incremental in-memory merge (no full readbacks).
+/// - Yields whenever the user scrolls, switches tabs, or reloads.
 class IndexingController extends Notifier<IndexingState> {
-  static const int _batchFlushSize = 16;
+  static const int _clipBatchSize = 8;
+  static const int _thumbConcurrency = 4;
+  static const int _dbFlushSize = 64;
+  static const int _compactEvery = 1000;
+  static const ThumbnailSize _clipThumbSize = ThumbnailSize.square(256);
+
   bool _running = false;
   bool _paused = false;
   List<AssetEntity> _pendingAssets = const [];
@@ -156,6 +167,34 @@ class IndexingController extends Notifier<IndexingState> {
     }
   }
 
+  Future<List<Uint8List?>> _prefetchThumbBatch(List<AssetEntity> assets) async {
+    final out = List<Uint8List?>.filled(assets.length, null);
+    var nextIdx = 0;
+
+    Future<void> worker() async {
+      while (true) {
+        final idx = nextIdx++;
+        if (idx >= assets.length) return;
+        try {
+          out[idx] = await assets[idx].thumbnailDataWithSize(
+            _clipThumbSize,
+            format: ThumbnailFormat.jpeg,
+            quality: 80,
+          );
+        } catch (e) {
+          debugPrint('Thumbnail fetch skipped for ${assets[idx].id}: $e');
+          out[idx] = null;
+        }
+      }
+    }
+
+    final workers = assets.length < _thumbConcurrency
+        ? assets.length
+        : _thumbConcurrency;
+    await Future.wait(List.generate(workers, (_) => worker()));
+    return out;
+  }
+
   Future<void> _runWorker() async {
     if (_running) return;
     _running = true;
@@ -173,10 +212,13 @@ class IndexingController extends Notifier<IndexingState> {
       );
 
       final clip = ref.read(clipEngineProvider);
+      final insightsClassifier = ref.read(clipInsightsClassifierProvider);
+      final ocrService = ref.read(ocrServiceProvider);
       final repo = ref.read(lanceDbRepoProvider);
       final foldersCtrl = ref.read(smartFoldersProvider.notifier);
 
       await clip.ensureInitialized();
+      await insightsClassifier.ensureInitialized();
       await foldersCtrl.ensureInitialized();
 
       if (_paused) {
@@ -193,41 +235,92 @@ class IndexingController extends Notifier<IndexingState> {
 
       final stopwatch = Stopwatch()..start();
       var lastUiEmitMs = 0;
-      final batch = <PhotoUpsertEntry>[];
+      final dbBatch = <PhotoUpsertEntry>[];
+      final insightBatch = <PhotoInsightRecord>[];
+      final faceBatch = <FaceDetectionRecord>[];
+      final faceCandidateAssets = <AssetEntity>[];
+      final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
       var processedCount = 0;
+      var sinceLastCompact = 0;
       String? lastFolderName;
       int? lastFolderColor;
 
-      for (final asset in queue) {
+      // Double-buffered prefetch: start loading batch 0 thumbnails immediately
+      var batchStart = 0;
+      Future<List<Uint8List?>>? nextThumbFuture;
+      if (queue.isNotEmpty) {
+        final firstEnd = queue.length < _clipBatchSize
+            ? queue.length
+            : _clipBatchSize;
+        nextThumbFuture = _prefetchThumbBatch(queue.sublist(0, firstEnd));
+      }
+
+      while (batchStart < queue.length) {
         if (_paused) {
-          _pendingAssets = queue.sublist(processedCount);
+          _pendingAssets = queue.sublist(batchStart);
           break;
         }
 
-        try {
-          final thumbBytes = await asset.thumbnailDataWithSize(
-            const ThumbnailSize.square(320),
-            format: ThumbnailFormat.jpeg,
-            quality: 85,
-          );
+        await UiInteractionGate.instance.yieldIfBusy();
+        if (_paused) {
+          _pendingAssets = queue.sublist(batchStart);
+          break;
+        }
 
-          if (thumbBytes != null && thumbBytes.isNotEmpty) {
-            final vec = await clip.encodeImageBytes(thumbBytes);
-            if (vec != null) {
-              final existing = ref.read(galleryProvider).indexedById[asset.id];
+        final batchEnd = (batchStart + _clipBatchSize) > queue.length
+            ? queue.length
+            : batchStart + _clipBatchSize;
+        final batchAssets = queue.sublist(batchStart, batchEnd);
+        final thumbBytesList = await nextThumbFuture!;
+
+        // Immediately kick off prefetch for the NEXT batch while ONNX runs on THIS batch
+        if (batchEnd < queue.length) {
+          final lookaheadEnd = (batchEnd + _clipBatchSize) > queue.length
+              ? queue.length
+              : batchEnd + _clipBatchSize;
+          nextThumbFuture =
+              _prefetchThumbBatch(queue.sublist(batchEnd, lookaheadEnd));
+        } else {
+          nextThumbFuture = null;
+        }
+
+        // Collect valid compressed thumbnail slices
+        final validBytes = <Uint8List>[];
+        final validAssetPositions = <int>[];
+        for (var i = 0; i < thumbBytesList.length; i++) {
+          final b = thumbBytesList[i];
+          if (b != null && b.isNotEmpty) {
+            validBytes.add(b);
+            validAssetPositions.add(i);
+          }
+        }
+
+        if (validBytes.isNotEmpty) {
+          try {
+            final analyzed = await clip.encodeAndAnalyzeImageBatch(validBytes);
+            final embeddings = analyzed.vectors;
+            final metrics = analyzed.metrics;
+            final existingMap = ref.read(galleryProvider).indexedById;
+            final foldersState = ref.read(smartFoldersProvider);
+
+            for (var k = 0; k < embeddings.length; k++) {
+              final vec = embeddings[k];
+              if (vec == null) continue;
+              final asset = batchAssets[validAssetPositions[k]];
+              final metric = k < metrics.length ? metrics[k] : null;
+              final existing = existingMap[asset.id];
               final (autoFolder, autoScore) = foldersCtrl.classifyVector(vec);
               final keepManual = existing?.isManualFolder ?? false;
               final assignedId =
                   keepManual ? existing!.smartFolderId : autoFolder;
 
-              final folderRecord =
-                  ref.read(smartFoldersProvider).findById(assignedId);
+              final folderRecord = foldersState.findById(assignedId);
               if (folderRecord != null) {
                 lastFolderName = folderRecord.name;
                 lastFolderColor = folderRecord.colorHex;
               }
 
-              batch.add(
+              dbBatch.add(
                 PhotoUpsertEntry(
                   mediaId: asset.id,
                   title: asset.title ?? 'IMG_${asset.id}',
@@ -244,25 +337,68 @@ class IndexingController extends Notifier<IndexingState> {
                   vector: vec,
                 ),
               );
+
+              final ins = insightsClassifier.classify(
+                imageVec: vec,
+                metrics: metric,
+                smartFolderId: assignedId,
+              );
+
+              var ocrText = '';
+              if (assignedId == 'documents' || ins.isScreenshot) {
+                ocrText = await ocrService.extractTextFromAsset(asset);
+              }
+              if (ins.likelyHasPerson && !ins.isScreenshot) {
+                faceCandidateAssets.add(asset);
+              }
+
+              insightBatch.add(
+                PhotoInsightRecord(
+                  mediaId: asset.id,
+                  ocrText: ocrText,
+                  blurScore: metric?.blurScore ?? 0.55,
+                  aestheticScore: ins.aestheticScore,
+                  dominantColor: metric?.dominantColor ?? 0xFF888888,
+                  colorBucket: metric?.colorBucket ?? 'Neutral',
+                  moodTag: ins.moodTag,
+                  autoTags: ins.autoTags,
+                  isScreenshot: ins.isScreenshot,
+                  updatedAt: nowSec,
+                ),
+              );
             }
+          } catch (e) {
+            debugPrint('Batch CLIP inference error at $batchStart: $e');
           }
-        } catch (e) {
-          debugPrint('Skipping asset ${asset.id} during indexing: $e');
         }
 
-        processedCount++;
+        processedCount += batchAssets.length;
+        sinceLastCompact += batchAssets.length;
+        batchStart = batchEnd;
 
-        final flushed = batch.length >= _batchFlushSize;
+        final flushed = dbBatch.length >= _dbFlushSize;
         if (flushed) {
-          await repo.upsertPhotos(batch);
-          batch.clear();
-          await ref.read(galleryProvider.notifier).refreshIndexSnapshot();
+          final toFlush = List<PhotoUpsertEntry>.from(dbBatch);
+          final insFlush = List<PhotoInsightRecord>.from(insightBatch);
+          dbBatch.clear();
+          insightBatch.clear();
+          await repo.upsertPhotos(toFlush);
+          if (insFlush.isNotEmpty) {
+            await repo.upsertPhotoInsights(insFlush);
+            ref.read(insightsProvider.notifier).mergeInsights(insFlush);
+          }
+          ref.read(galleryProvider.notifier).mergeIndexedEntries(toFlush);
+        }
+
+        if (!_paused && sinceLastCompact >= _compactEvery) {
+          sinceLastCompact = 0;
+          await repo.compact();
         }
 
         final elapsedMs = stopwatch.elapsedMilliseconds;
         if (flushed ||
-            processedCount == queue.length ||
-            (elapsedMs - lastUiEmitMs) >= 220) {
+            processedCount >= queue.length ||
+            (elapsedMs - lastUiEmitMs) >= 200) {
           lastUiEmitMs = elapsedMs;
           final rate = elapsedMs > 300
               ? processedCount / (elapsedMs / 1000.0)
@@ -270,20 +406,70 @@ class IndexingController extends Notifier<IndexingState> {
           state = state.copyWith(
             phase: _paused ? IndexingPhase.paused : IndexingPhase.indexing,
             processed: processedCount,
-            currentAsset: asset,
+            currentAsset: batchAssets.last,
             lastAssignedFolderName: lastFolderName,
             lastAssignedFolderColor: lastFolderColor,
             photosPerSecond: rate,
           );
         }
 
-        // Yield between photos so scrolling & UI stay at 120 FPS
-        await Future<void>.delayed(const Duration(milliseconds: 16));
+        // Brief yield so touch/scroll events are processed immediately
+        await Future<void>.delayed(const Duration(milliseconds: 6));
       }
 
-      if (batch.isNotEmpty) {
-        await repo.upsertPhotos(batch);
-        batch.clear();
+      if (dbBatch.isNotEmpty) {
+        final toFlush = List<PhotoUpsertEntry>.from(dbBatch);
+        dbBatch.clear();
+        await repo.upsertPhotos(toFlush);
+        ref.read(galleryProvider.notifier).mergeIndexedEntries(toFlush);
+      }
+      if (insightBatch.isNotEmpty) {
+        final insFlush = List<PhotoInsightRecord>.from(insightBatch);
+        insightBatch.clear();
+        await repo.upsertPhotoInsights(insFlush);
+        ref.read(insightsProvider.notifier).mergeInsights(insFlush);
+      }
+
+      // Opportunistic YuNet + SFace pass on portrait/people photos
+      if (!_paused && faceCandidateAssets.isNotEmpty) {
+        try {
+          final faceEngine = ref.read(faceEngineProvider);
+          await faceEngine.ensureInitialized();
+          for (final asset in faceCandidateAssets.take(120)) {
+            if (_paused) break;
+            await UiInteractionGate.instance.yieldIfBusy();
+            final bytes = await asset.thumbnailDataWithSize(
+              const ThumbnailSize.square(420),
+              format: ThumbnailFormat.jpeg,
+              quality: 84,
+            );
+            if (bytes != null && bytes.isNotEmpty) {
+              final faces = await faceEngine.detectAndEmbedFaces(bytes);
+              for (var i = 0; i < faces.length; i++) {
+                final f = faces[i];
+                faceBatch.add(
+                  FaceDetectionRecord(
+                    faceId: '${asset.id}_$i',
+                    mediaId: asset.id,
+                    bboxX: f.bboxX,
+                    bboxY: f.bboxY,
+                    bboxW: f.bboxW,
+                    bboxH: f.bboxH,
+                    confidence: f.confidence,
+                    vector: f.embedding128,
+                  ),
+                );
+              }
+            }
+          }
+          if (faceBatch.isNotEmpty) {
+            await repo.upsertFaces(faceBatch);
+            await repo.clusterFaces(threshold: 0.42);
+            await ref.read(peopleProvider.notifier).loadPeople();
+          }
+        } catch (e) {
+          debugPrint('Background face indexing skipped: $e');
+        }
       }
 
       if (!_paused) {

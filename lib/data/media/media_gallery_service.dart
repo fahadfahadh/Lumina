@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:photo_manager/photo_manager.dart';
 import 'package:share_plus/share_plus.dart';
@@ -29,6 +30,15 @@ class DeviceAlbum {
 /// Never copies images into app storage; reads directly from device MediaStore.
 class MediaGalleryService {
   static const int pageSize = 200;
+  Timer? _changeDebounce;
+  void Function(dynamic)? _changeCallback;
+
+  static FilterOptionGroup get _defaultFilter => FilterOptionGroup(
+        containsPathModified: true,
+        orders: [
+          const OrderOption(type: OrderOptionType.createDate, asc: false),
+        ],
+      );
 
   Future<GalleryPermissionAccess> checkPermission() async {
     final state = await PhotoManager.getPermissionState(
@@ -70,22 +80,38 @@ class MediaGalleryService {
     return GalleryPermissionAccess.denied;
   }
 
-  /// Fetches all image-only albums sorted by asset count (All Photos first).
+  /// Fast single-query lookup for the combined "All Photos" album without counting every folder.
+  Future<DeviceAlbum?> loadAllAlbumFast() async {
+    final paths = await PhotoManager.getAssetPathList(
+      type: RequestType.image,
+      onlyAll: true,
+      filterOption: _defaultFilter,
+    );
+    if (paths.isEmpty) return null;
+    final all = paths.first;
+    final count = await all.assetCountAsync;
+    return DeviceAlbum(
+      id: all.id,
+      name: 'All Photos',
+      assetCount: count,
+      isAll: true,
+      path: all,
+    );
+  }
+
+  /// Fetches all image-only albums with concurrent count queries.
   Future<List<DeviceAlbum>> loadAlbums() async {
     final paths = await PhotoManager.getAssetPathList(
       type: RequestType.image,
       hasAll: true,
-      filterOption: FilterOptionGroup(
-        containsPathModified: true,
-        orders: [
-          const OrderOption(type: OrderOptionType.createDate, asc: false),
-        ],
-      ),
+      filterOption: _defaultFilter,
     );
 
+    final counts = await Future.wait(paths.map((p) => p.assetCountAsync));
     final albums = <DeviceAlbum>[];
-    for (final p in paths) {
-      final count = await p.assetCountAsync;
+    for (var i = 0; i < paths.length; i++) {
+      final p = paths[i];
+      final count = counts[i];
       if (count <= 0 && !p.isAll) continue;
       albums.add(
         DeviceAlbum(
@@ -98,6 +124,14 @@ class MediaGalleryService {
       );
     }
     return albums;
+  }
+
+  Future<List<AssetEntity>> loadAlbumRange(
+    AssetPathEntity album, {
+    required int start,
+    required int end,
+  }) {
+    return album.getAssetListRange(start: start, end: end);
   }
 
   Future<List<AssetEntity>> loadAlbumPage(
@@ -138,11 +172,22 @@ class MediaGalleryService {
   }
 
   void startChangeListener(VoidCallback onChanged) {
-    PhotoManager.addChangeCallback((_) => onChanged());
+    stopChangeListener();
+    _changeCallback = (_) {
+      _changeDebounce?.cancel();
+      _changeDebounce = Timer(const Duration(milliseconds: 750), onChanged);
+    };
+    PhotoManager.addChangeCallback(_changeCallback!);
     PhotoManager.startChangeNotify();
   }
 
   void stopChangeListener() {
+    _changeDebounce?.cancel();
+    _changeDebounce = null;
+    if (_changeCallback != null) {
+      PhotoManager.removeChangeCallback(_changeCallback!);
+      _changeCallback = null;
+    }
     PhotoManager.stopChangeNotify();
   }
 }

@@ -120,9 +120,10 @@ class _LuminaIndexingCardState extends ConsumerState<LuminaIndexingCard>
         '${idx.photosPerSecond > 0 ? '${idx.photosPerSecond.toStringAsFixed(1)} img/s • ' : ''}${_formatEta(idx.estimatedRemaining)}',
     };
 
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 16),
-      child: Container(
+    return RepaintBoundary(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16),
+        child: Container(
         padding: const EdgeInsets.all(1.3),
         decoration: BoxDecoration(
           gradient: p.prismGradient,
@@ -263,33 +264,35 @@ class _LuminaIndexingCardState extends ConsumerState<LuminaIndexingCard>
                 child: SizedBox(
                   height: 5,
                   child: idx.phase == IndexingPhase.indexing
-                      ? AnimatedBuilder(
-                          animation: _shimmerCtrl,
-                          builder: (context, _) {
-                            return Stack(
-                              fit: StackFit.expand,
-                              children: [
-                                ColoredBox(color: p.surfaceElevated),
-                                FractionallySizedBox(
-                                  alignment: Alignment.centerLeft,
-                                  widthFactor: idx.progress.clamp(0.02, 1.0),
-                                  child: DecoratedBox(
-                                    decoration: BoxDecoration(
-                                      gradient: LinearGradient(
-                                        colors: [p.gold, p.violet, p.cyan],
-                                        stops: [
-                                          0.0,
-                                          (0.35 + 0.3 * _shimmerCtrl.value)
-                                              .clamp(0.1, 0.9),
-                                          1.0,
-                                        ],
+                      ? RepaintBoundary(
+                          child: AnimatedBuilder(
+                            animation: _shimmerCtrl,
+                            builder: (context, _) {
+                              return Stack(
+                                fit: StackFit.expand,
+                                children: [
+                                  ColoredBox(color: p.surfaceElevated),
+                                  FractionallySizedBox(
+                                    alignment: Alignment.centerLeft,
+                                    widthFactor: idx.progress.clamp(0.02, 1.0),
+                                    child: DecoratedBox(
+                                      decoration: BoxDecoration(
+                                        gradient: LinearGradient(
+                                          colors: [p.gold, p.violet, p.cyan],
+                                          stops: [
+                                            0.0,
+                                            (0.35 + 0.3 * _shimmerCtrl.value)
+                                                .clamp(0.1, 0.9),
+                                            1.0,
+                                          ],
+                                        ),
                                       ),
                                     ),
                                   ),
-                                ),
-                              ],
-                            );
-                          },
+                                ],
+                              );
+                            },
+                          ),
                         )
                       : LinearProgressIndicator(
                           value: idx.phase == IndexingPhase.paused
@@ -303,6 +306,7 @@ class _LuminaIndexingCardState extends ConsumerState<LuminaIndexingCard>
             ],
           ),
         ),
+      ),
       ),
     );
   }
