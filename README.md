@@ -34,6 +34,6 @@ cargo test --release -- --nocapture
 flutter analyze
 flutter test
 
-# Production Release APK
-flutter build apk --release
+# Production Release APK (arm64-v8a)
+flutter build apk --release --target-platform android-arm64
 ```

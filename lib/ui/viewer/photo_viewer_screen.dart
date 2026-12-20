@@ -13,6 +13,7 @@ import '../../data/lancedb/lancedb_repository.dart';
 import '../../data/system/wallpaper_service.dart';
 import '../../state/app_providers.dart';
 import '../../state/gallery_notifier.dart';
+import '../../state/insights_notifier.dart';
 import '../../state/search_notifier.dart';
 import '../folders/move_to_folder_sheet.dart';
 import 'exif_inspector_sheet.dart';
@@ -122,6 +123,93 @@ class _PhotoViewerScreenState extends ConsumerState<PhotoViewerScreen>
       _slideshowSeconds = 0;
       _hudVisible = true;
     });
+  }
+
+  Future<void> _showOcrSheet() async {
+    final p = context.lumina;
+    final asset = _currentAsset;
+    final ocrFuture = ref
+        .read(insightsProvider.notifier)
+        .extractAndSaveOcrForAsset(asset);
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: p.surfaceElevated,
+      builder: (ctx) => FutureBuilder<String>(
+        future: ocrFuture,
+        builder: (ctx, snap) {
+          final isDone = snap.connectionState == ConnectionState.done;
+          final text = snap.data?.trim() ?? '';
+          return SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(20, 18, 20, 24),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Icon(Icons.document_scanner_outlined, color: p.cyan),
+                      const SizedBox(width: 8),
+                      Text(
+                        'Live Text (Offline OCR)',
+                        style: Theme.of(ctx).textTheme.titleMedium,
+                      ),
+                      const Spacer(),
+                      if (isDone && text.isNotEmpty)
+                        TextButton.icon(
+                          onPressed: () async {
+                            await Clipboard.setData(ClipboardData(text: text));
+                            if (ctx.mounted) {
+                              ScaffoldMessenger.of(ctx).showSnackBar(
+                                const SnackBar(
+                                  content: Text('Copied extracted text'),
+                                ),
+                              );
+                            }
+                          },
+                          icon: Icon(Icons.copy_rounded,
+                              size: 16, color: p.gold),
+                          label: Text('Copy All',
+                              style: TextStyle(color: p.gold)),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  if (!isDone)
+                    const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 28),
+                      child: Center(child: CircularProgressIndicator()),
+                    )
+                  else if (text.isEmpty)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 20),
+                      child: Text(
+                        'No readable text detected in this photo.',
+                        style: TextStyle(color: p.inkSecondary),
+                      ),
+                    )
+                  else
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxHeight: 280),
+                      child: SingleChildScrollView(
+                        child: SelectableText(
+                          text,
+                          style: TextStyle(
+                            color: p.inkPrimary,
+                            fontSize: 13.5,
+                            height: 1.45,
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
   }
 
   Future<void> _showWallpaperDialog() async {
@@ -652,7 +740,9 @@ class _PhotoViewerScreenState extends ConsumerState<PhotoViewerScreen>
                                 ],
                               ),
                               onSelected: (action) {
-                                if (action == 'wallpaper') {
+                                if (action == 'ocr') {
+                                  _showOcrSheet();
+                                } else if (action == 'wallpaper') {
                                   _showWallpaperDialog();
                                 } else if (action == 'slideshow') {
                                   _toggleSlideshow();
@@ -661,6 +751,17 @@ class _PhotoViewerScreenState extends ConsumerState<PhotoViewerScreen>
                                 }
                               },
                               itemBuilder: (_) => [
+                                const PopupMenuItem(
+                                  value: 'ocr',
+                                  child: Row(
+                                    children: [
+                                      Icon(Icons.document_scanner_outlined,
+                                          size: 18),
+                                      SizedBox(width: 10),
+                                      Text('Extract Text (OCR)'),
+                                    ],
+                                  ),
+                                ),
                                 const PopupMenuItem(
                                   value: 'wallpaper',
                                   child: Row(

@@ -17,6 +17,14 @@ $Models = @(
     @{
         Name = "text_model_quantized.onnx"
         Url  = "https://huggingface.co/Xenova/clip-vit-base-patch32/resolve/main/onnx/text_model_quantized.onnx"
+    },
+    @{
+        Name = "face_detection_yunet_2023mar.onnx"
+        Url  = "https://huggingface.co/opencv/face_detection_yunet/resolve/main/face_detection_yunet_2023mar.onnx"
+    },
+    @{
+        Name = "face_recognition_sface_2021dec_int8bq.onnx"
+        Url  = "https://huggingface.co/opencv/face_recognition_sface/resolve/main/face_recognition_sface_2021dec_int8bq.onnx"
     }
 )
 

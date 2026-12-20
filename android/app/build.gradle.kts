@@ -28,6 +28,8 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = false
+            // Exclude non-arm64 ABIs bundled by plugins (LanceDB FFI targets arm64-v8a)
+            excludes += setOf("lib/x86_64/**", "lib/armeabi-v7a/**", "lib/x86/**")
         }
     }
 
@@ -35,6 +37,8 @@ android {
         release {
             // Signing with debug keys so `flutter build apk --release` produces a directly installable APK.
             signingConfig = signingConfigs.getByName("debug")
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

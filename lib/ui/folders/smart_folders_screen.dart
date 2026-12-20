@@ -6,15 +6,25 @@ import '../../core/theme/lumina_tokens.dart';
 import '../../core/widgets/media_thumbnail.dart';
 import '../../data/lancedb/lancedb_repository.dart';
 import '../../state/gallery_notifier.dart';
+import '../../state/insights_notifier.dart';
+import '../../state/people_notifier.dart';
 import '../../state/smart_folders_notifier.dart';
+import '../people/people_tab_view.dart';
 import 'create_folder_sheet.dart';
 import 'folder_icons.dart';
 import 'smart_folder_detail_screen.dart';
 
-class SmartFoldersScreen extends ConsumerWidget {
+class SmartFoldersScreen extends ConsumerStatefulWidget {
   const SmartFoldersScreen({super.key});
 
-  Future<void> _runAutoFormat(BuildContext context, WidgetRef ref) async {
+  @override
+  ConsumerState<SmartFoldersScreen> createState() => _SmartFoldersScreenState();
+}
+
+class _SmartFoldersScreenState extends ConsumerState<SmartFoldersScreen> {
+  int _section = 0; // 0 = Smart Folders, 1 = People
+
+  Future<void> _runAutoFormat(BuildContext context) async {
     HapticFeedback.mediumImpact();
     final res = await ref
         .read(smartFoldersProvider.notifier)
@@ -46,10 +56,14 @@ class SmartFoldersScreen extends ConsumerWidget {
   }
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  Widget build(BuildContext context) {
     final p = context.lumina;
     final foldersState = ref.watch(smartFoldersProvider);
     final gallery = ref.watch(galleryProvider);
+    final peopleCount = ref.watch(peopleProvider.select((s) => s.people.length));
+    // Watch insights count so Best-Shot cover collages refresh reactively
+    ref.watch(insightsProvider.select((s) => s.byId.length));
+    final insightsNotifier = ref.read(insightsProvider.notifier);
 
     return CustomScrollView(
       physics: const BouncingScrollPhysics(),
@@ -67,12 +81,14 @@ class SmartFoldersScreen extends ConsumerWidget {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            'Smart Folders',
+                            _section == 0 ? 'Smart Folders' : 'People',
                             style: Theme.of(context).textTheme.headlineMedium,
                           ),
                           const SizedBox(height: 3),
                           Text(
-                            'Virtual AI organization • 0 bytes duplicated',
+                            _section == 0
+                                ? 'Virtual AI organization • 0 bytes duplicated'
+                                : 'On-device face clustering • YuNet + SFace INT8',
                             style: TextStyle(
                               fontSize: 12.5,
                               color: p.inkSecondary,
@@ -81,65 +97,101 @@ class SmartFoldersScreen extends ConsumerWidget {
                         ],
                       ),
                     ),
-                    IconButton.filledTonal(
-                      onPressed: foldersState.isFormatting
-                          ? null
-                          : () => _runAutoFormat(context, ref),
-                      style: IconButton.styleFrom(
-                        backgroundColor: p.surfaceElevated,
-                        foregroundColor: p.gold,
-                      ),
-                      tooltip: 'Auto-Format Library',
-                      icon: foldersState.isFormatting
-                          ? SizedBox(
-                              width: 18,
-                              height: 18,
-                              child: CircularProgressIndicator(
-                                strokeWidth: 2,
-                                color: p.gold,
-                              ),
-                            )
-                          : const Icon(Icons.auto_fix_high_rounded),
-                    ),
-                    const SizedBox(width: 8),
-                    DecoratedBox(
-                      decoration: BoxDecoration(
-                        gradient: p.prismGradient,
-                        borderRadius: BorderRadius.circular(14),
-                      ),
-                      child: InkWell(
-                        borderRadius: BorderRadius.circular(14),
-                        onTap: () => _openCreateFolder(context),
-                        child: const Padding(
-                          padding: EdgeInsets.symmetric(
-                            horizontal: 14,
-                            vertical: 10,
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(
-                                Icons.add_rounded,
-                                size: 18,
-                                color: Color(0xFF0A0B10),
-                              ),
-                              SizedBox(width: 4),
-                              Text(
-                                'Add Folder',
-                                style: TextStyle(
-                                  color: Color(0xFF0A0B10),
-                                  fontWeight: FontWeight.w700,
-                                  fontSize: 13,
+                    if (_section == 0) ...[
+                      IconButton.filledTonal(
+                        onPressed: foldersState.isFormatting
+                            ? null
+                            : () => _runAutoFormat(context),
+                        style: IconButton.styleFrom(
+                          backgroundColor: p.surfaceElevated,
+                          foregroundColor: p.gold,
+                        ),
+                        tooltip: 'Auto-Format Library',
+                        icon: foldersState.isFormatting
+                            ? SizedBox(
+                                width: 18,
+                                height: 18,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  color: p.gold,
                                 ),
-                              ),
-                            ],
+                              )
+                            : const Icon(Icons.auto_fix_high_rounded),
+                      ),
+                      const SizedBox(width: 8),
+                      DecoratedBox(
+                        decoration: BoxDecoration(
+                          gradient: p.prismGradient,
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(14),
+                          onTap: () => _openCreateFolder(context),
+                          child: const Padding(
+                            padding: EdgeInsets.symmetric(
+                              horizontal: 14,
+                              vertical: 10,
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.add_rounded,
+                                  size: 18,
+                                  color: Color(0xFF0A0B10),
+                                ),
+                                SizedBox(width: 4),
+                                Text(
+                                  'Add Folder',
+                                  style: TextStyle(
+                                    color: Color(0xFF0A0B10),
+                                    fontWeight: FontWeight.w700,
+                                    fontSize: 13,
+                                  ),
+                                ),
+                              ],
+                            ),
                           ),
                         ),
                       ),
-                    ),
+                    ],
                   ],
                 ),
-                if (foldersState.lastFormatSummary != null) ...[
+                const SizedBox(height: 12),
+                // Segmented switcher: Smart Folders | People
+                Container(
+                  padding: const EdgeInsets.all(4),
+                  decoration: BoxDecoration(
+                    color: p.surface,
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(color: p.glassBorder),
+                  ),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: _SegmentButton(
+                          label: 'Smart Folders (${foldersState.folders.length})',
+                          active: _section == 0,
+                          onTap: () {
+                            HapticFeedback.selectionClick();
+                            setState(() => _section = 0);
+                          },
+                        ),
+                      ),
+                      Expanded(
+                        child: _SegmentButton(
+                          label: 'People${peopleCount > 0 ? ' ($peopleCount)' : ''}',
+                          active: _section == 1,
+                          onTap: () {
+                            HapticFeedback.selectionClick();
+                            setState(() => _section = 1);
+                          },
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                if (_section == 0 && foldersState.lastFormatSummary != null) ...[
                   const SizedBox(height: 10),
                   Container(
                     padding: const EdgeInsets.symmetric(
@@ -176,7 +228,9 @@ class SmartFoldersScreen extends ConsumerWidget {
             ),
           ),
         ),
-        if (foldersState.isLoading && foldersState.folders.isEmpty)
+        if (_section == 1)
+          const PeopleTabView()
+        else if (foldersState.isLoading && foldersState.folders.isEmpty)
           const SliverFillRemaining(
             child: Center(child: CircularProgressIndicator()),
           )
@@ -188,9 +242,12 @@ class SmartFoldersScreen extends ConsumerWidget {
                 (context, index) {
                   final folder = foldersState.folders[index];
                   final matched = gallery.assetsForSmartFolder(folder.folderId);
+                  final bestCovers =
+                      insightsNotifier.bestCoverAssets(matched, count: 3);
                   return _SmartFolderBentoCard(
                     folder: folder,
-                    assets: matched,
+                    totalCount: matched.length,
+                    previewAssets: bestCovers,
                     onTap: () {
                       Navigator.of(context).push(
                         MaterialPageRoute(
@@ -216,14 +273,56 @@ class SmartFoldersScreen extends ConsumerWidget {
   }
 }
 
+class _SegmentButton extends StatelessWidget {
+  final String label;
+  final bool active;
+  final VoidCallback onTap;
+
+  const _SegmentButton({
+    required this.label,
+    required this.active,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.lumina;
+    return GestureDetector(
+      onTap: onTap,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 180),
+        padding: const EdgeInsets.symmetric(vertical: 8),
+        decoration: BoxDecoration(
+          color: active ? p.gold.withValues(alpha: 0.16) : Colors.transparent,
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(
+            color: active ? p.gold.withValues(alpha: 0.45) : Colors.transparent,
+          ),
+        ),
+        alignment: Alignment.center,
+        child: Text(
+          label,
+          style: TextStyle(
+            fontSize: 12.5,
+            fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+            color: active ? p.gold : p.inkSecondary,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _SmartFolderBentoCard extends StatelessWidget {
   final SmartFolderRecord folder;
-  final List<AssetEntity> assets;
+  final int totalCount;
+  final List<AssetEntity> previewAssets;
   final VoidCallback onTap;
 
   const _SmartFolderBentoCard({
     required this.folder,
-    required this.assets,
+    required this.totalCount,
+    required this.previewAssets,
     required this.onTap,
   });
 
@@ -231,7 +330,6 @@ class _SmartFolderBentoCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final p = context.lumina;
     final accent = Color(folder.colorHex);
-    final preview = assets.take(3).toList(growable: false);
 
     return InkWell(
       onTap: onTap,
@@ -281,7 +379,7 @@ class _SmartFolderBentoCard extends StatelessWidget {
                     border: Border.all(color: p.glassBorder),
                   ),
                   child: Text(
-                    '${assets.length}',
+                    '$totalCount',
                     style: Theme.of(context).textTheme.labelMedium?.copyWith(
                           color: accent,
                         ),
@@ -291,7 +389,7 @@ class _SmartFolderBentoCard extends StatelessWidget {
             ),
             const SizedBox(height: 12),
             Expanded(
-              child: preview.isEmpty
+              child: previewAssets.isEmpty
                   ? Container(
                       decoration: BoxDecoration(
                         color: p.surfaceElevated.withValues(alpha: 0.7),
@@ -305,7 +403,7 @@ class _SmartFolderBentoCard extends StatelessWidget {
                         size: 26,
                       ),
                     )
-                  : _FannedCollage(assets: preview),
+                  : _FannedCollage(assets: previewAssets),
             ),
             const SizedBox(height: 10),
             Text(
@@ -318,7 +416,7 @@ class _SmartFolderBentoCard extends StatelessWidget {
             ),
             const SizedBox(height: 2),
             Text(
-              folder.isSystem ? 'Suggested • AI Auto' : 'Custom • AI Auto',
+              folder.isSystem ? 'Suggested • Best Cover' : 'Custom • Best Cover',
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: TextStyle(fontSize: 11.5, color: p.inkSecondary),

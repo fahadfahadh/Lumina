@@ -6,7 +6,9 @@ import '../../data/media/media_gallery_service.dart';
 import '../../state/app_providers.dart';
 import '../../state/gallery_notifier.dart';
 import '../../state/indexing_controller.dart';
+import '../../state/insights_notifier.dart';
 import '../../state/smart_folders_notifier.dart';
+import '../cleanup/cleanup_advisor_screen.dart';
 
 class StudioScreen extends ConsumerWidget {
   const StudioScreen({super.key});
@@ -26,6 +28,11 @@ class StudioScreen extends ConsumerWidget {
     final themeMode = ref.watch(themeModeProvider);
     final cols = ref.watch(gridColumnsProvider);
     final foldersCount = ref.watch(smartFoldersProvider).folders.length;
+    final insightsState = ref.watch(insightsProvider);
+    final insightsNotifier = ref.read(insightsProvider.notifier);
+    final blurryCount = insightsNotifier.blurryAssets(gallery.allAssets).length;
+    final screenshotCount =
+        insightsNotifier.screenshotAssets(gallery.allAssets).length;
 
     return ListView(
       physics: const BouncingScrollPhysics(),
@@ -105,6 +112,72 @@ class StudioScreen extends ConsumerWidget {
                   color: p.inkSecondary,
                   height: 1.4,
                 ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 14),
+
+        // AI Cleanup Advisor Card
+        Container(
+          padding: const EdgeInsets.all(18),
+          decoration: BoxDecoration(
+            color: p.surface,
+            borderRadius: BorderRadius.circular(22),
+            border: Border.all(color: p.cyan.withValues(alpha: 0.28)),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Icon(Icons.cleaning_services_rounded, color: p.cyan, size: 21),
+                  const SizedBox(width: 8),
+                  Text(
+                    'AI Cleanup Advisor',
+                    style: Theme.of(context).textTheme.titleMedium,
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  Expanded(
+                    child: _StatTile(
+                      label: 'Duplicates',
+                      value: '${insightsState.duplicateGroups.length}',
+                      accent: p.gold,
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: _StatTile(
+                      label: 'Blurry',
+                      value: '$blurryCount',
+                      accent: p.danger,
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: _StatTile(
+                      label: 'Docs/Shots',
+                      value: '$screenshotCount',
+                      accent: p.cyan,
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              FilledButton.tonalIcon(
+                onPressed: () {
+                  Navigator.of(context).push(
+                    MaterialPageRoute(
+                      builder: (_) => const CleanupAdvisorScreen(),
+                    ),
+                  );
+                },
+                icon: const Icon(Icons.auto_fix_high_rounded, size: 18),
+                label: const Text('Review Duplicates, Blurry & Screenshots'),
               ),
             ],
           ),

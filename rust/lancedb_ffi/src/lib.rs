@@ -20,8 +20,16 @@ use serde_json::{Value, json};
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
 
 const EMBEDDING_DIM: i32 = 512;
+const FACE_EMBEDDING_DIM: i32 = 128;
+const CLIP_IMAGE_SIZE: u32 = 224;
+const CLIP_PLANE_LEN: usize = (CLIP_IMAGE_SIZE * CLIP_IMAGE_SIZE) as usize;
+const CLIP_TENSOR_LEN: usize = 3 * CLIP_PLANE_LEN;
+const CLIP_MEAN: [f32; 3] = [0.48145466, 0.4578275, 0.40821073];
+const CLIP_STD: [f32; 3] = [0.26862954, 0.26130258, 0.27577711];
 const PHOTOS_TABLE: &str = "photos";
 const FOLDERS_TABLE: &str = "smart_folders";
+const INSIGHTS_TABLE: &str = "photo_insights";
+const FACES_TABLE: &str = "faces";
 
 struct DbContext {
     dir: PathBuf,
@@ -188,6 +196,212 @@ struct SmartFolderMeta {
     color_hex: i64,
     is_system: bool,
     sort_order: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PhotoInsightMeta {
+    media_id: String,
+    #[serde(default)]
+    ocr_text: String,
+    #[serde(default)]
+    blur_score: f32,
+    #[serde(default)]
+    aesthetic_score: f32,
+    #[serde(default)]
+    dominant_color: i64,
+    #[serde(default)]
+    color_bucket: String,
+    #[serde(default)]
+    mood_tag: String,
+    #[serde(default)]
+    auto_tags_json: String,
+    #[serde(default)]
+    is_screenshot: bool,
+    #[serde(default)]
+    updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct FaceMeta {
+    face_id: String,
+    media_id: String,
+    bbox_x: f32,
+    bbox_y: f32,
+    bbox_w: f32,
+    bbox_h: f32,
+    confidence: f32,
+    #[serde(default)]
+    cluster_id: String,
+    #[serde(default)]
+    person_name: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ImageVisualMetrics {
+    blur_score: f32,
+    dominant_color: i64,
+    color_bucket: String,
+    brightness: f32,
+    contrast: f32,
+}
+
+fn insights_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("media_id", DataType::Utf8, false),
+        Field::new("ocr_text", DataType::Utf8, false),
+        Field::new("blur_score", DataType::Float32, false),
+        Field::new("aesthetic_score", DataType::Float32, false),
+        Field::new("dominant_color", DataType::Int64, false),
+        Field::new("color_bucket", DataType::Utf8, false),
+        Field::new("mood_tag", DataType::Utf8, false),
+        Field::new("auto_tags_json", DataType::Utf8, false),
+        Field::new("is_screenshot", DataType::Boolean, false),
+        Field::new("updated_at", DataType::Int64, false),
+    ]))
+}
+
+fn faces_schema(dim: i32) -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("face_id", DataType::Utf8, false),
+        Field::new("media_id", DataType::Utf8, false),
+        Field::new("bbox_x", DataType::Float32, false),
+        Field::new("bbox_y", DataType::Float32, false),
+        Field::new("bbox_w", DataType::Float32, false),
+        Field::new("bbox_h", DataType::Float32, false),
+        Field::new("confidence", DataType::Float32, false),
+        Field::new("cluster_id", DataType::Utf8, false),
+        Field::new("person_name", DataType::Utf8, false),
+        Field::new(
+            "vector",
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), dim),
+            false,
+        ),
+    ]))
+}
+
+fn build_insights_batch(metas: &[PhotoInsightMeta]) -> Result<RecordBatch, String> {
+    let media_ids: Vec<&str> = metas.iter().map(|m| m.media_id.as_str()).collect();
+    let ocrs: Vec<&str> = metas.iter().map(|m| m.ocr_text.as_str()).collect();
+    let blurs: Vec<f32> = metas.iter().map(|m| m.blur_score).collect();
+    let aesthetics: Vec<f32> = metas.iter().map(|m| m.aesthetic_score).collect();
+    let colors: Vec<i64> = metas.iter().map(|m| m.dominant_color).collect();
+    let buckets: Vec<&str> = metas.iter().map(|m| m.color_bucket.as_str()).collect();
+    let moods: Vec<&str> = metas.iter().map(|m| m.mood_tag.as_str()).collect();
+    let tags: Vec<&str> = metas.iter().map(|m| m.auto_tags_json.as_str()).collect();
+    let screenshots: Vec<bool> = metas.iter().map(|m| m.is_screenshot).collect();
+    let updated: Vec<i64> = metas.iter().map(|m| m.updated_at).collect();
+
+    RecordBatch::try_new(
+        insights_schema(),
+        vec![
+            Arc::new(StringArray::from(media_ids)),
+            Arc::new(StringArray::from(ocrs)),
+            Arc::new(Float32Array::from(blurs)),
+            Arc::new(Float32Array::from(aesthetics)),
+            Arc::new(Int64Array::from(colors)),
+            Arc::new(StringArray::from(buckets)),
+            Arc::new(StringArray::from(moods)),
+            Arc::new(StringArray::from(tags)),
+            Arc::new(BooleanArray::from(screenshots)),
+            Arc::new(Int64Array::from(updated)),
+        ],
+    )
+    .map_err(|e| format!("Failed creating photo_insights RecordBatch: {e}"))
+}
+
+fn build_faces_batch(
+    metas: &[FaceMeta],
+    flat_vectors: &[f32],
+    dim: i32,
+) -> Result<RecordBatch, String> {
+    let count = metas.len();
+    let expected = count * (dim as usize);
+    if flat_vectors.len() != expected {
+        return Err(format!(
+            "Face vector length {} does not match count({count}) * dim({dim})",
+            flat_vectors.len()
+        ));
+    }
+
+    let face_ids: Vec<&str> = metas.iter().map(|m| m.face_id.as_str()).collect();
+    let media_ids: Vec<&str> = metas.iter().map(|m| m.media_id.as_str()).collect();
+    let bxs: Vec<f32> = metas.iter().map(|m| m.bbox_x).collect();
+    let bys: Vec<f32> = metas.iter().map(|m| m.bbox_y).collect();
+    let bws: Vec<f32> = metas.iter().map(|m| m.bbox_w).collect();
+    let bhs: Vec<f32> = metas.iter().map(|m| m.bbox_h).collect();
+    let confs: Vec<f32> = metas.iter().map(|m| m.confidence).collect();
+    let cids: Vec<&str> = metas.iter().map(|m| m.cluster_id.as_str()).collect();
+    let names: Vec<&str> = metas.iter().map(|m| m.person_name.as_str()).collect();
+
+    let item_field = Arc::new(Field::new("item", DataType::Float32, true));
+    let vec_values = Arc::new(Float32Array::from(flat_vectors.to_vec())) as ArrayRef;
+    let vector_col = FixedSizeListArray::try_new(item_field, dim, vec_values, None)
+        .map_err(|e| format!("Failed creating face FixedSizeListArray: {e}"))?;
+
+    RecordBatch::try_new(
+        faces_schema(dim),
+        vec![
+            Arc::new(StringArray::from(face_ids)),
+            Arc::new(StringArray::from(media_ids)),
+            Arc::new(Float32Array::from(bxs)),
+            Arc::new(Float32Array::from(bys)),
+            Arc::new(Float32Array::from(bws)),
+            Arc::new(Float32Array::from(bhs)),
+            Arc::new(Float32Array::from(confs)),
+            Arc::new(StringArray::from(cids)),
+            Arc::new(StringArray::from(names)),
+            Arc::new(vector_col),
+        ],
+    )
+    .map_err(|e| format!("Failed creating faces RecordBatch: {e}"))
+}
+
+struct DisjointSet {
+    parent: Vec<usize>,
+    rank: Vec<u8>,
+}
+
+impl DisjointSet {
+    fn new(n: usize) -> Self {
+        Self {
+            parent: (0..n).collect(),
+            rank: vec![0; n],
+        }
+    }
+
+    fn find(&mut self, mut x: usize) -> usize {
+        while self.parent[x] != x {
+            self.parent[x] = self.parent[self.parent[x]];
+            x = self.parent[x];
+        }
+        x
+    }
+
+    fn union(&mut self, a: usize, b: usize) {
+        let ra = self.find(a);
+        let rb = self.find(b);
+        if ra == rb {
+            return;
+        }
+        if self.rank[ra] < self.rank[rb] {
+            self.parent[ra] = rb;
+        } else if self.rank[ra] > self.rank[rb] {
+            self.parent[rb] = ra;
+        } else {
+            self.parent[rb] = ra;
+            self.rank[ra] = self.rank[ra].saturating_add(1);
+        }
+    }
+}
+
+#[inline]
+fn dot_product(a: &[f32], b: &[f32]) -> f32 {
+    let mut sum = 0.0f32;
+    let len = a.len().min(b.len());
+    for i in 0..len {
+        sum += a[i] * b[i];
+    }
+    sum
 }
 
 fn build_photos_batch(
@@ -471,6 +685,8 @@ pub extern "C" fn lancedb_open(db_dir: *const c_char) -> *mut c_char {
                 .map_err(|e| format!("Failed connecting to LanceDB at '{path_str}': {e}"))?;
             ensure_table(&conn, PHOTOS_TABLE, photos_schema(EMBEDDING_DIM)).await?;
             ensure_table(&conn, FOLDERS_TABLE, smart_folders_schema(EMBEDDING_DIM)).await?;
+            ensure_table(&conn, INSIGHTS_TABLE, insights_schema()).await?;
+            ensure_table(&conn, FACES_TABLE, faces_schema(FACE_EMBEDDING_DIM)).await?;
             Ok::<Connection, String>(conn)
         })?;
 
@@ -1067,13 +1283,18 @@ pub extern "C" fn lancedb_delete_photos(
         }
 
         runtime().block_on(async {
-            let table = open_table_checked(&ctx.conn, PHOTOS_TABLE).await?;
+            let photos_tbl = open_table_checked(&ctx.conn, PHOTOS_TABLE).await?;
+            let insights_tbl = ensure_table(&ctx.conn, INSIGHTS_TABLE, insights_schema()).await?;
+            let faces_tbl =
+                ensure_table(&ctx.conn, FACES_TABLE, faces_schema(FACE_EMBEDDING_DIM)).await?;
             for chunk in ids.chunks(200) {
                 let predicate = build_in_clause("media_id", chunk);
-                table
+                photos_tbl
                     .delete(&predicate)
                     .await
                     .map_err(|e| format!("Failed deleting photos from LanceDB: {e}"))?;
+                let _ = insights_tbl.delete(&predicate).await;
+                let _ = faces_tbl.delete(&predicate).await;
             }
             Ok::<(), String>(())
         })?;
@@ -1087,12 +1308,10 @@ pub extern "C" fn lancedb_compact(handle: i64) -> *mut c_char {
     ffi_guard(|| {
         let ctx = get_context(handle)?;
         runtime().block_on(async {
-            for name in [PHOTOS_TABLE, FOLDERS_TABLE] {
-                let table = open_table_checked(&ctx.conn, name).await?;
-                table
-                    .optimize(OptimizeAction::All)
-                    .await
-                    .map_err(|e| format!("Failed optimizing table '{name}': {e}"))?;
+            for name in [PHOTOS_TABLE, FOLDERS_TABLE, INSIGHTS_TABLE, FACES_TABLE] {
+                if let Ok(table) = open_table_checked(&ctx.conn, name).await {
+                    let _ = table.optimize(OptimizeAction::All).await;
+                }
             }
             Ok::<(), String>(())
         })?;
@@ -1109,6 +1328,989 @@ pub extern "C" fn lancedb_free_string(ptr: *mut c_char) {
             let _ = CString::from_raw(ptr);
         }
     }
+}
+
+fn compute_visual_metrics(cropped: &image::RgbImage) -> ImageVisualMetrics {
+    let w = cropped.width() as usize;
+    let h = cropped.height() as usize;
+    let total_px = (w * h) as f64;
+    if w < 3 || h < 3 || total_px <= 0.0 {
+        return ImageVisualMetrics {
+            blur_score: 0.5,
+            dominant_color: 0xFF888888,
+            color_bucket: "Neutral".to_string(),
+            brightness: 0.5,
+            contrast: 0.2,
+        };
+    }
+
+    let mut luma = Vec::with_capacity(w * h);
+    let mut sum_l = 0.0f64;
+    let mut sum_l2 = 0.0f64;
+    let mut sum_r = 0.0f64;
+    let mut sum_g = 0.0f64;
+    let mut sum_b = 0.0f64;
+    let mut sat_sum = 0.0f64;
+    let mut warm_votes = 0u32;
+    let mut cool_votes = 0u32;
+    let mut hue_bins = [0u32; 12];
+    let mut bin_rgb = [[0u64; 3]; 12];
+
+    for px in cropped.pixels() {
+        let r = px[0] as f64 / 255.0;
+        let g = px[1] as f64 / 255.0;
+        let b = px[2] as f64 / 255.0;
+        let l = 0.299 * r + 0.587 * g + 0.114 * b;
+        luma.push(l as f32);
+        sum_l += l;
+        sum_l2 += l * l;
+        sum_r += r;
+        sum_g += g;
+        sum_b += b;
+
+        let max_c = r.max(g).max(b);
+        let min_c = r.min(g).min(b);
+        let delta = max_c - min_c;
+        let sat = if max_c > 1e-6 { delta / max_c } else { 0.0 };
+        sat_sum += sat;
+
+        if sat > 0.22 && max_c > 0.14 {
+            let mut hue = if delta < 1e-6 {
+                0.0
+            } else if (max_c - r).abs() < 1e-6 {
+                60.0 * (((g - b) / delta) % 6.0)
+            } else if (max_c - g).abs() < 1e-6 {
+                60.0 * (((b - r) / delta) + 2.0)
+            } else {
+                60.0 * (((r - g) / delta) + 4.0)
+            };
+            if hue < 0.0 {
+                hue += 360.0;
+            }
+            let bin = ((hue / 30.0) as usize).min(11);
+            hue_bins[bin] += 1;
+            bin_rgb[bin][0] += px[0] as u64;
+            bin_rgb[bin][1] += px[1] as u64;
+            bin_rgb[bin][2] += px[2] as u64;
+
+            if !(80.0..=270.0).contains(&hue) {
+                warm_votes += 1;
+            } else {
+                cool_votes += 1;
+            }
+        }
+    }
+
+    let mean_l = sum_l / total_px;
+    let var_l = (sum_l2 / total_px - mean_l * mean_l).max(0.0);
+    let contrast = var_l.sqrt() as f32;
+    let avg_sat = (sat_sum / total_px) as f32;
+
+    // 4-neighbor Laplacian variance normalized to [0, 1] sharpness score
+    let mut lap_sum = 0.0f64;
+    let mut lap_sq = 0.0f64;
+    let mut lap_n = 0.0f64;
+    for y in 1..(h - 1) {
+        let row = y * w;
+        for x in 1..(w - 1) {
+            let c = luma[row + x] as f64;
+            let lap = luma[row + x - 1] as f64
+                + luma[row + x + 1] as f64
+                + luma[row - w + x] as f64
+                + luma[row + w + x] as f64
+                - 4.0 * c;
+            lap_sum += lap;
+            lap_sq += lap * lap;
+            lap_n += 1.0;
+        }
+    }
+    let lap_mean = if lap_n > 0.0 { lap_sum / lap_n } else { 0.0 };
+    let lap_var = if lap_n > 0.0 {
+        (lap_sq / lap_n - lap_mean * lap_mean).max(0.0)
+    } else {
+        0.0
+    };
+    // Empirically maps crisp images (~0.015+ variance on [0,1] luma) close to 0.7..1.0
+    let blur_score = (1.0 - (-lap_var * 90.0).exp()).clamp(0.0, 1.0) as f32;
+
+    let (dom_r, dom_g, dom_b) = if let Some((best_bin, &votes)) =
+        hue_bins.iter().enumerate().max_by_key(|&(_, &v)| v)
+    {
+        if votes > 250 {
+            let v = votes as u64;
+            (
+                (bin_rgb[best_bin][0] / v) as u8,
+                (bin_rgb[best_bin][1] / v) as u8,
+                (bin_rgb[best_bin][2] / v) as u8,
+            )
+        } else {
+            (
+                ((sum_r / total_px) * 255.0) as u8,
+                ((sum_g / total_px) * 255.0) as u8,
+                ((sum_b / total_px) * 255.0) as u8,
+            )
+        }
+    } else {
+        (
+            ((sum_r / total_px) * 255.0) as u8,
+            ((sum_g / total_px) * 255.0) as u8,
+            ((sum_b / total_px) * 255.0) as u8,
+        )
+    };
+
+    let dominant_color =
+        0xFF00_0000i64 | ((dom_r as i64) << 16) | ((dom_g as i64) << 8) | (dom_b as i64);
+
+    let color_bucket = if mean_l < 0.24 {
+        "Dark"
+    } else if mean_l > 0.78 && avg_sat < 0.24 {
+        "Light"
+    } else if avg_sat > 0.44 {
+        "Vibrant"
+    } else if warm_votes > cool_votes.saturating_mul(12) / 10 && warm_votes > 400 {
+        "Warm"
+    } else if cool_votes > warm_votes.saturating_mul(12) / 10 && cool_votes > 400 {
+        "Cool"
+    } else {
+        "Neutral"
+    };
+
+    ImageVisualMetrics {
+        blur_score,
+        dominant_color,
+        color_bucket: color_bucket.to_string(),
+        brightness: mean_l as f32,
+        contrast,
+    }
+}
+
+fn preprocess_single_clip_image(
+    bytes: &[u8],
+    out_tensor: &mut [f32],
+) -> Option<ImageVisualMetrics> {
+    if bytes.is_empty() || out_tensor.len() != CLIP_TENSOR_LEN {
+        return None;
+    }
+
+    let decoded = image::load_from_memory(bytes).ok()?;
+    let (w, h) = (decoded.width(), decoded.height());
+    if w == 0 || h == 0 {
+        return None;
+    }
+
+    let (new_w, new_h) = if w < h {
+        (
+            CLIP_IMAGE_SIZE,
+            CLIP_IMAGE_SIZE.max(((h as f64 * CLIP_IMAGE_SIZE as f64) / w as f64).round() as u32),
+        )
+    } else {
+        (
+            CLIP_IMAGE_SIZE.max(((w as f64 * CLIP_IMAGE_SIZE as f64) / h as f64).round() as u32),
+            CLIP_IMAGE_SIZE,
+        )
+    };
+
+    let resized = decoded.resize_exact(new_w, new_h, image::imageops::FilterType::Triangle);
+    let left = (new_w.saturating_sub(CLIP_IMAGE_SIZE)) / 2;
+    let top = (new_h.saturating_sub(CLIP_IMAGE_SIZE)) / 2;
+    let cropped = resized
+        .crop_imm(left, top, CLIP_IMAGE_SIZE, CLIP_IMAGE_SIZE)
+        .to_rgb8();
+
+    let metrics = compute_visual_metrics(&cropped);
+
+    let inv_std_r = 1.0f32 / CLIP_STD[0];
+    let inv_std_g = 1.0f32 / CLIP_STD[1];
+    let inv_std_b = 1.0f32 / CLIP_STD[2];
+    let inv_255 = 1.0f32 / 255.0f32;
+
+    let (r_plane, rest) = out_tensor.split_at_mut(CLIP_PLANE_LEN);
+    let (g_plane, b_plane) = rest.split_at_mut(CLIP_PLANE_LEN);
+
+    for (idx, px) in cropped.pixels().enumerate() {
+        let r = px[0] as f32 * inv_255;
+        let g = px[1] as f32 * inv_255;
+        let b = px[2] as f32 * inv_255;
+        r_plane[idx] = (r - CLIP_MEAN[0]) * inv_std_r;
+        g_plane[idx] = (g - CLIP_MEAN[1]) * inv_std_g;
+        b_plane[idx] = (b - CLIP_MEAN[2]) * inv_std_b;
+    }
+
+    Some(metrics)
+}
+
+/// Multi-threaded native CLIP ViT-B/32 NCHW preprocessing using `image` + `rayon`.
+/// Writes planar float32 tensors `[count, 3, 224, 224]` directly into `out_tensors_ptr`.
+/// Returns number of successfully decoded images, or `-1` on invalid pointers/panic.
+#[unsafe(no_mangle)]
+pub extern "C" fn lancedb_preprocess_clip_batch(
+    data_ptr: *const u8,
+    offsets_ptr: *const i32,
+    lengths_ptr: *const i32,
+    count: i32,
+    out_tensors_ptr: *mut f32,
+    out_valid_ptr: *mut u8,
+) -> i32 {
+    let result = panic::catch_unwind(AssertUnwindSafe(|| {
+        if count <= 0 {
+            return 0;
+        }
+        if data_ptr.is_null()
+            || offsets_ptr.is_null()
+            || lengths_ptr.is_null()
+            || out_tensors_ptr.is_null()
+            || out_valid_ptr.is_null()
+        {
+            return -1;
+        }
+
+        let n = count as usize;
+        let offsets = unsafe { std::slice::from_raw_parts(offsets_ptr, n) };
+        let lengths = unsafe { std::slice::from_raw_parts(lengths_ptr, n) };
+
+        let mut total_data_len: usize = 0;
+        for i in 0..n {
+            if offsets[i] < 0 || lengths[i] < 0 {
+                return -1;
+            }
+            let end = match (offsets[i] as usize).checked_add(lengths[i] as usize) {
+                Some(e) => e,
+                None => return -1,
+            };
+            if end > total_data_len {
+                total_data_len = end;
+            }
+        }
+
+        let data = unsafe { std::slice::from_raw_parts(data_ptr, total_data_len) };
+        let out_tensors = unsafe { std::slice::from_raw_parts_mut(out_tensors_ptr, n * CLIP_TENSOR_LEN) };
+        let out_valid = unsafe { std::slice::from_raw_parts_mut(out_valid_ptr, n) };
+
+        let slices: Vec<&[u8]> = (0..n)
+            .map(|i| {
+                let start = offsets[i] as usize;
+                let end = start + lengths[i] as usize;
+                &data[start..end]
+            })
+            .collect();
+
+        if n > 1 {
+            use rayon::prelude::*;
+            out_tensors
+                .par_chunks_exact_mut(CLIP_TENSOR_LEN)
+                .zip(out_valid.par_iter_mut())
+                .zip(slices.par_iter())
+                .for_each(|((tensor_slot, valid_slot), img_bytes)| {
+                    *valid_slot = if preprocess_single_clip_image(img_bytes, tensor_slot).is_some() {
+                        1
+                    } else {
+                        0
+                    };
+                });
+        } else {
+            out_valid[0] = if preprocess_single_clip_image(
+                slices[0],
+                &mut out_tensors[..CLIP_TENSOR_LEN],
+            )
+            .is_some()
+            {
+                1
+            } else {
+                0
+            };
+        }
+
+        out_valid.iter().map(|&v| v as i32).sum()
+    }));
+
+    result.unwrap_or(-1)
+}
+
+/// Single-pass multi-threaded CLIP preprocessing + visual quality/color metrics JSON export.
+#[unsafe(no_mangle)]
+pub extern "C" fn lancedb_analyze_clip_batch(
+    data_ptr: *const u8,
+    offsets_ptr: *const i32,
+    lengths_ptr: *const i32,
+    count: i32,
+    out_tensors_ptr: *mut f32,
+    out_valid_ptr: *mut u8,
+) -> *mut c_char {
+    ffi_guard(|| {
+        if count <= 0 {
+            return Ok(json!({ "valid_count": 0, "metrics": [] }));
+        }
+        if data_ptr.is_null()
+            || offsets_ptr.is_null()
+            || lengths_ptr.is_null()
+            || out_tensors_ptr.is_null()
+            || out_valid_ptr.is_null()
+        {
+            return Err("Null pointer passed to lancedb_analyze_clip_batch".to_string());
+        }
+
+        let n = count as usize;
+        let offsets = unsafe { std::slice::from_raw_parts(offsets_ptr, n) };
+        let lengths = unsafe { std::slice::from_raw_parts(lengths_ptr, n) };
+
+        let mut total_data_len: usize = 0;
+        for i in 0..n {
+            if offsets[i] < 0 || lengths[i] < 0 {
+                return Err("Negative offset/length in batch".to_string());
+            }
+            let end = (offsets[i] as usize)
+                .checked_add(lengths[i] as usize)
+                .ok_or_else(|| "Offset overflow in batch".to_string())?;
+            if end > total_data_len {
+                total_data_len = end;
+            }
+        }
+
+        let data = unsafe { std::slice::from_raw_parts(data_ptr, total_data_len) };
+        let out_tensors =
+            unsafe { std::slice::from_raw_parts_mut(out_tensors_ptr, n * CLIP_TENSOR_LEN) };
+        let out_valid = unsafe { std::slice::from_raw_parts_mut(out_valid_ptr, n) };
+
+        let slices: Vec<&[u8]> = (0..n)
+            .map(|i| {
+                let start = offsets[i] as usize;
+                let end = start + lengths[i] as usize;
+                &data[start..end]
+            })
+            .collect();
+
+        let mut metrics: Vec<Option<ImageVisualMetrics>> = vec![None; n];
+        if n > 1 {
+            use rayon::prelude::*;
+            out_tensors
+                .par_chunks_exact_mut(CLIP_TENSOR_LEN)
+                .zip(out_valid.par_iter_mut())
+                .zip(metrics.par_iter_mut())
+                .zip(slices.par_iter())
+                .for_each(|(((tensor_slot, valid_slot), metric_slot), img_bytes)| {
+                    if let Some(m) = preprocess_single_clip_image(img_bytes, tensor_slot) {
+                        *valid_slot = 1;
+                        *metric_slot = Some(m);
+                    } else {
+                        *valid_slot = 0;
+                        *metric_slot = None;
+                    }
+                });
+        } else if let Some(m) =
+            preprocess_single_clip_image(slices[0], &mut out_tensors[..CLIP_TENSOR_LEN])
+        {
+            out_valid[0] = 1;
+            metrics[0] = Some(m);
+        } else {
+            out_valid[0] = 0;
+        }
+
+        let valid_count: i32 = out_valid.iter().map(|&v| v as i32).sum();
+        Ok(json!({ "valid_count": valid_count, "metrics": metrics }))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn lancedb_upsert_photo_insights(
+    handle: i64,
+    insights_json: *const c_char,
+) -> *mut c_char {
+    ffi_guard(|| {
+        let ctx = get_context(handle)?;
+        let raw = cstr_to_str(insights_json)?;
+        let metas: Vec<PhotoInsightMeta> = serde_json::from_str(&raw)
+            .map_err(|e| format!("Invalid photo_insights JSON: {e}"))?;
+        if metas.is_empty() {
+            return Ok(json!({ "upserted": 0 }));
+        }
+
+        let schema = insights_schema();
+        let batch = build_insights_batch(&metas)?;
+        let reader = RecordBatchIterator::new(vec![Ok(batch)].into_iter(), schema);
+
+        runtime().block_on(async {
+            let table = ensure_table(&ctx.conn, INSIGHTS_TABLE, insights_schema()).await?;
+            let mut merge = table.merge_insert(&["media_id"]);
+            merge
+                .when_matched_update_all(None)
+                .when_not_matched_insert_all();
+            merge
+                .execute(Box::new(reader))
+                .await
+                .map_err(|e| format!("Failed merge_insert on photo_insights: {e}"))?;
+            Ok::<(), String>(())
+        })?;
+
+        Ok(json!({ "upserted": metas.len() }))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn lancedb_get_all_insights(handle: i64) -> *mut c_char {
+    ffi_guard(|| {
+        let ctx = get_context(handle)?;
+        let rows = runtime().block_on(async {
+            let table = ensure_table(&ctx.conn, INSIGHTS_TABLE, insights_schema()).await?;
+            let batches: Vec<RecordBatch> = table
+                .query()
+                .execute()
+                .await
+                .map_err(|e| format!("Failed querying photo_insights: {e}"))?
+                .try_collect()
+                .await
+                .map_err(|e| format!("Failed collecting photo_insights: {e}"))?;
+
+            let mut out = Vec::new();
+            for batch in batches {
+                let ids = col_str(&batch, "media_id")?;
+                let ocrs = col_str(&batch, "ocr_text")?;
+                let blurs = col_f32(&batch, "blur_score")?;
+                let aesthetics = col_f32(&batch, "aesthetic_score")?;
+                let colors = col_i64(&batch, "dominant_color")?;
+                let buckets = col_str(&batch, "color_bucket")?;
+                let moods = col_str(&batch, "mood_tag")?;
+                let tags = col_str(&batch, "auto_tags_json")?;
+                let screenshots = col_bool(&batch, "is_screenshot")?;
+                let updated = col_i64(&batch, "updated_at")?;
+
+                for row in 0..batch.num_rows() {
+                    out.push(json!({
+                        "media_id": ids.value(row),
+                        "ocr_text": ocrs.value(row),
+                        "blur_score": blurs.value(row),
+                        "aesthetic_score": aesthetics.value(row),
+                        "dominant_color": colors.value(row),
+                        "color_bucket": buckets.value(row),
+                        "mood_tag": moods.value(row),
+                        "auto_tags_json": tags.value(row),
+                        "is_screenshot": screenshots.value(row),
+                        "updated_at": updated.value(row),
+                    }));
+                }
+            }
+            Ok::<Vec<Value>, String>(out)
+        })?;
+
+        Ok(Value::Array(rows))
+    })
+}
+
+fn build_ocr_snippet(text: &str, needle_lower: &str) -> String {
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let lower = normalized.to_lowercase();
+    if let Some(pos) = lower.find(needle_lower) {
+        let start = normalized
+            .char_indices()
+            .take_while(|(i, _)| *i + 24 < pos)
+            .last()
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        let mut snippet: String = normalized[start..].chars().take(72).collect();
+        if start > 0 {
+            snippet.insert(0, '…');
+        }
+        if normalized[start..].chars().count() > 72 {
+            snippet.push('…');
+        }
+        snippet
+    } else {
+        let mut snippet: String = normalized.chars().take(72).collect();
+        if normalized.chars().count() > 72 {
+            snippet.push('…');
+        }
+        snippet
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn lancedb_search_ocr(
+    handle: i64,
+    query: *const c_char,
+    limit: i32,
+) -> *mut c_char {
+    ffi_guard(|| {
+        let ctx = get_context(handle)?;
+        let q = cstr_to_str(query)?.trim().to_lowercase();
+        if q.is_empty() {
+            return Ok(Value::Array(Vec::new()));
+        }
+        let tokens: Vec<&str> = q.split_whitespace().filter(|t| !t.is_empty()).collect();
+        let max_hits = if limit <= 0 { 60usize } else { limit as usize };
+
+        let hits = runtime().block_on(async {
+            let table = ensure_table(&ctx.conn, INSIGHTS_TABLE, insights_schema()).await?;
+            let batches: Vec<RecordBatch> = table
+                .query()
+                .select(Select::columns(&["media_id", "ocr_text"]))
+                .execute()
+                .await
+                .map_err(|e| format!("Failed scanning OCR text: {e}"))?
+                .try_collect()
+                .await
+                .map_err(|e| format!("Failed collecting OCR text: {e}"))?;
+
+            let mut out = Vec::new();
+            for batch in batches {
+                let ids = col_str(&batch, "media_id")?;
+                let ocrs = col_str(&batch, "ocr_text")?;
+                for row in 0..batch.num_rows() {
+                    let ocr = ocrs.value(row);
+                    if ocr.is_empty() {
+                        continue;
+                    }
+                    let lower = ocr.to_lowercase();
+                    if tokens.iter().all(|tok| lower.contains(tok)) {
+                        let first_tok = tokens.first().copied().unwrap_or(&q);
+                        out.push(json!({
+                            "media_id": ids.value(row),
+                            "snippet": build_ocr_snippet(ocr, first_tok),
+                        }));
+                        if out.len() >= max_hits {
+                            return Ok::<Vec<Value>, String>(out);
+                        }
+                    }
+                }
+            }
+            Ok::<Vec<Value>, String>(out)
+        })?;
+
+        Ok(Value::Array(hits))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn lancedb_find_duplicates(
+    handle: i64,
+    similarity_threshold: f32,
+    max_groups: i32,
+) -> *mut c_char {
+    ffi_guard(|| {
+        let ctx = get_context(handle)?;
+        let thresh = similarity_threshold.clamp(0.70, 0.999);
+        let limit_groups = if max_groups <= 0 { 60usize } else { max_groups as usize };
+
+        let rows: Vec<(String, Vec<f32>)> = runtime().block_on(async {
+            let table = open_table_checked(&ctx.conn, PHOTOS_TABLE).await?;
+            let batches: Vec<RecordBatch> = table
+                .query()
+                .select(Select::columns(&["media_id", "vector"]))
+                .execute()
+                .await
+                .map_err(|e| format!("Failed reading photo vectors: {e}"))?
+                .try_collect()
+                .await
+                .map_err(|e| format!("Failed collecting photo vectors: {e}"))?;
+
+            let mut list = Vec::new();
+            for batch in batches {
+                let ids = col_str(&batch, "media_id")?;
+                let vecs = col_fsl(&batch, "vector")?;
+                for row in 0..batch.num_rows() {
+                    let arr = vecs.value(row);
+                    let f32_arr = arr
+                        .as_any()
+                        .downcast_ref::<Float32Array>()
+                        .ok_or_else(|| "Vector column values are not Float32Array".to_string())?;
+                    list.push((ids.value(row).to_string(), f32_arr.values().to_vec()));
+                }
+            }
+            Ok::<Vec<(String, Vec<f32>)>, String>(list)
+        })?;
+
+        let n = rows.len();
+        if n < 2 {
+            return Ok(Value::Array(Vec::new()));
+        }
+
+        // Parallel upper-triangle cosine similarity scan using rayon
+        use rayon::prelude::*;
+        let matched_edges: Vec<(usize, usize, f32)> = (0..n)
+            .into_par_iter()
+            .flat_map_iter(|i| {
+                let vi = &rows[i].1;
+                let rows_ref = &rows;
+                ((i + 1)..n).filter_map(move |j| {
+                    let sim = dot_product(vi, &rows_ref[j].1);
+                    if sim >= thresh {
+                        Some((i, j, sim))
+                    } else {
+                        None
+                    }
+                })
+            })
+            .collect();
+
+        if matched_edges.is_empty() {
+            return Ok(Value::Array(Vec::new()));
+        }
+
+        let mut dsu = DisjointSet::new(n);
+        for &(a, b, _) in &matched_edges {
+            dsu.union(a, b);
+        }
+
+        let mut groups_map: HashMap<usize, (Vec<usize>, f32)> = HashMap::new();
+        for &(a, b, sim) in &matched_edges {
+            let root = dsu.find(a);
+            let entry = groups_map.entry(root).or_insert_with(|| (Vec::new(), sim));
+            if sim > entry.1 {
+                entry.1 = sim;
+            }
+            if !entry.0.contains(&a) {
+                entry.0.push(a);
+            }
+            if !entry.0.contains(&b) {
+                entry.0.push(b);
+            }
+        }
+
+        let mut groups: Vec<(Vec<String>, f32)> = groups_map
+            .into_values()
+            .filter(|(members, _)| members.len() >= 2)
+            .map(|(members, max_sim)| {
+                let ids = members.into_iter().map(|idx| rows[idx].0.clone()).collect();
+                (ids, max_sim)
+            })
+            .collect();
+
+        groups.sort_by(|a, b| {
+            b.0.len()
+                .cmp(&a.0.len())
+                .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
+        });
+        groups.truncate(limit_groups);
+
+        let out: Vec<Value> = groups
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (media_ids, max_sim))| {
+                json!({
+                    "group_id": format!("dup_{idx}"),
+                    "media_ids": media_ids,
+                    "max_similarity": max_sim,
+                })
+            })
+            .collect();
+
+        Ok(Value::Array(out))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn lancedb_upsert_faces(
+    handle: i64,
+    faces_json: *const c_char,
+    vectors_ptr: *const f32,
+    count: i32,
+    dim: i32,
+) -> *mut c_char {
+    ffi_guard(|| {
+        let ctx = get_context(handle)?;
+        if count <= 0 {
+            return Ok(json!({ "upserted": 0 }));
+        }
+        if dim != FACE_EMBEDDING_DIM {
+            return Err(format!("Expected face dim {FACE_EMBEDDING_DIM}, got {dim}"));
+        }
+        if vectors_ptr.is_null() {
+            return Err("Null face vectors pointer".to_string());
+        }
+
+        let json_str = cstr_to_str(faces_json)?;
+        let metas: Vec<FaceMeta> =
+            serde_json::from_str(&json_str).map_err(|e| format!("Invalid faces JSON: {e}"))?;
+        if metas.len() != count as usize {
+            return Err("Face metadata count does not match vector count".to_string());
+        }
+
+        let total_floats = (count as usize) * (dim as usize);
+        let vec_slice = unsafe { std::slice::from_raw_parts(vectors_ptr, total_floats) };
+        let schema = faces_schema(dim);
+        let batch = build_faces_batch(&metas, vec_slice, dim)?;
+        let reader = RecordBatchIterator::new(vec![Ok(batch)].into_iter(), schema);
+
+        runtime().block_on(async {
+            let table = ensure_table(&ctx.conn, FACES_TABLE, faces_schema(dim)).await?;
+            let mut merge = table.merge_insert(&["face_id"]);
+            merge
+                .when_matched_update_all(None)
+                .when_not_matched_insert_all();
+            merge
+                .execute(Box::new(reader))
+                .await
+                .map_err(|e| format!("Failed merge_insert on faces: {e}"))?;
+            Ok::<(), String>(())
+        })?;
+
+        Ok(json!({ "upserted": metas.len() }))
+    })
+}
+
+async fn load_all_faces(conn: &Connection) -> Result<(Vec<FaceMeta>, Vec<f32>), String> {
+    let table = ensure_table(conn, FACES_TABLE, faces_schema(FACE_EMBEDDING_DIM)).await?;
+    let batches: Vec<RecordBatch> = table
+        .query()
+        .execute()
+        .await
+        .map_err(|e| format!("Failed querying faces table: {e}"))?
+        .try_collect()
+        .await
+        .map_err(|e| format!("Failed collecting faces table: {e}"))?;
+
+    let mut metas = Vec::new();
+    let mut flat_vecs = Vec::new();
+    for batch in batches {
+        let face_ids = col_str(&batch, "face_id")?;
+        let media_ids = col_str(&batch, "media_id")?;
+        let bxs = col_f32(&batch, "bbox_x")?;
+        let bys = col_f32(&batch, "bbox_y")?;
+        let bws = col_f32(&batch, "bbox_w")?;
+        let bhs = col_f32(&batch, "bbox_h")?;
+        let confs = col_f32(&batch, "confidence")?;
+        let cids = col_str(&batch, "cluster_id")?;
+        let names = col_str(&batch, "person_name")?;
+        let vecs = col_fsl(&batch, "vector")?;
+
+        for row in 0..batch.num_rows() {
+            metas.push(FaceMeta {
+                face_id: face_ids.value(row).to_string(),
+                media_id: media_ids.value(row).to_string(),
+                bbox_x: bxs.value(row),
+                bbox_y: bys.value(row),
+                bbox_w: bws.value(row),
+                bbox_h: bhs.value(row),
+                confidence: confs.value(row),
+                cluster_id: cids.value(row).to_string(),
+                person_name: names.value(row).to_string(),
+            });
+            let arr = vecs.value(row);
+            let f32_arr = arr
+                .as_any()
+                .downcast_ref::<Float32Array>()
+                .ok_or_else(|| "Face vector values are not Float32Array".to_string())?;
+            flat_vecs.extend_from_slice(f32_arr.values());
+        }
+    }
+
+    Ok((metas, flat_vecs))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn lancedb_cluster_faces(
+    handle: i64,
+    similarity_threshold: f32,
+) -> *mut c_char {
+    ffi_guard(|| {
+        let ctx = get_context(handle)?;
+        let thresh = similarity_threshold.clamp(0.20, 0.95);
+        let dim = FACE_EMBEDDING_DIM as usize;
+
+        let summary = runtime().block_on(async {
+            let (mut metas, flat_vecs) = load_all_faces(&ctx.conn).await?;
+            let n = metas.len();
+            if n == 0 {
+                return Ok::<Value, String>(json!({ "clusters": 0, "total_faces": 0 }));
+            }
+
+            let mut dsu = DisjointSet::new(n);
+            for i in 0..n {
+                let vi = &flat_vecs[i * dim..(i + 1) * dim];
+                for j in (i + 1)..n {
+                    let vj = &flat_vecs[j * dim..(j + 1) * dim];
+                    if dot_product(vi, vj) >= thresh {
+                        dsu.union(i, j);
+                    }
+                }
+            }
+
+            let mut members_by_root: HashMap<usize, Vec<usize>> = HashMap::new();
+            for i in 0..n {
+                members_by_root.entry(dsu.find(i)).or_default().push(i);
+            }
+
+            let mut cluster_count = 0usize;
+            for (_, members) in members_by_root {
+                cluster_count += 1;
+                // Preserve any existing user-assigned person_name and cluster_id
+                let named_id = members
+                    .iter()
+                    .find(|&&i| !metas[i].person_name.trim().is_empty())
+                    .map(|&i| (metas[i].cluster_id.clone(), metas[i].person_name.clone()));
+
+                let (cid, pname) = if let Some((existing_cid, existing_name)) = named_id {
+                    let safe_cid = if existing_cid.trim().is_empty() {
+                        format!("person_{}", cluster_count)
+                    } else {
+                        existing_cid
+                    };
+                    (safe_cid, existing_name)
+                } else {
+                    let first_existing = members
+                        .iter()
+                        .find(|&&i| !metas[i].cluster_id.trim().is_empty())
+                        .map(|&i| metas[i].cluster_id.clone());
+                    let cid = first_existing
+                        .unwrap_or_else(|| format!("person_{}", metas[members[0]].face_id));
+                    (cid, String::new())
+                };
+
+                for &i in &members {
+                    metas[i].cluster_id = cid.clone();
+                    metas[i].person_name = pname.clone();
+                }
+            }
+
+            let table = ensure_table(&ctx.conn, FACES_TABLE, faces_schema(FACE_EMBEDDING_DIM)).await?;
+            let schema = faces_schema(FACE_EMBEDDING_DIM);
+            let batch = build_faces_batch(&metas, &flat_vecs, FACE_EMBEDDING_DIM)?;
+            let reader = RecordBatchIterator::new(vec![Ok(batch)].into_iter(), schema);
+            let mut merge = table.merge_insert(&["face_id"]);
+            merge
+                .when_matched_update_all(None)
+                .when_not_matched_insert_all();
+            merge
+                .execute(Box::new(reader))
+                .await
+                .map_err(|e| format!("Failed persisting clustered faces: {e}"))?;
+
+            Ok::<Value, String>(json!({ "clusters": cluster_count, "total_faces": n }))
+        })?;
+
+        Ok(summary)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn lancedb_list_people(handle: i64) -> *mut c_char {
+    ffi_guard(|| {
+        let ctx = get_context(handle)?;
+        let people = runtime().block_on(async {
+            let (metas, _) = load_all_faces(&ctx.conn).await?;
+            let mut map: HashMap<String, Vec<FaceMeta>> = HashMap::new();
+            for m in metas {
+                let cid = if m.cluster_id.trim().is_empty() {
+                    format!("person_{}", m.face_id)
+                } else {
+                    m.cluster_id.clone()
+                };
+                map.entry(cid).or_default().push(m);
+            }
+
+            let mut out: Vec<(usize, bool, Value)> = Vec::new();
+            for (cid, mut faces) in map {
+                faces.sort_by(|a, b| {
+                    b.confidence
+                        .partial_cmp(&a.confidence)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                let cover = &faces[0];
+                let name = faces
+                    .iter()
+                    .find(|f| !f.person_name.trim().is_empty())
+                    .map(|f| f.person_name.clone())
+                    .unwrap_or_default();
+                let is_named = !name.is_empty();
+
+                let mut seen = std::collections::HashSet::new();
+                let mut media_ids = Vec::new();
+                for f in &faces {
+                    if seen.insert(f.media_id.clone()) {
+                        media_ids.push(f.media_id.clone());
+                    }
+                }
+                let photo_count = media_ids.len();
+
+                out.push((
+                    photo_count,
+                    is_named,
+                    json!({
+                        "cluster_id": cid,
+                        "person_name": name,
+                        "photo_count": photo_count,
+                        "cover_media_id": cover.media_id,
+                        "cover_bbox_x": cover.bbox_x,
+                        "cover_bbox_y": cover.bbox_y,
+                        "cover_bbox_w": cover.bbox_w,
+                        "cover_bbox_h": cover.bbox_h,
+                        "media_ids": media_ids,
+                    }),
+                ));
+            }
+
+            out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+            Ok::<Vec<Value>, String>(out.into_iter().map(|(_, _, v)| v).collect())
+        })?;
+
+        Ok(Value::Array(people))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn lancedb_rename_person(
+    handle: i64,
+    cluster_id: *const c_char,
+    new_name: *const c_char,
+) -> *mut c_char {
+    ffi_guard(|| {
+        let ctx = get_context(handle)?;
+        let cid = escape_sql_str(&cstr_to_str(cluster_id)?);
+        let name = escape_sql_str(cstr_to_str(new_name)?.trim());
+
+        runtime().block_on(async {
+            let table = ensure_table(&ctx.conn, FACES_TABLE, faces_schema(FACE_EMBEDDING_DIM)).await?;
+            table
+                .update()
+                .only_if(format!("cluster_id = '{cid}'"))
+                .column("person_name", format!("'{name}'"))
+                .execute()
+                .await
+                .map_err(|e| format!("Failed renaming person cluster: {e}"))?;
+            Ok::<(), String>(())
+        })?;
+
+        Ok(json!({ "renamed": true }))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn lancedb_merge_people(
+    handle: i64,
+    source_cluster_id: *const c_char,
+    target_cluster_id: *const c_char,
+) -> *mut c_char {
+    ffi_guard(|| {
+        let ctx = get_context(handle)?;
+        let src_raw = cstr_to_str(source_cluster_id)?;
+        let dst_raw = cstr_to_str(target_cluster_id)?;
+        if src_raw == dst_raw {
+            return Ok(json!({ "merged": false }));
+        }
+        let src = escape_sql_str(&src_raw);
+        let dst = escape_sql_str(&dst_raw);
+
+        runtime().block_on(async {
+            let (metas, _) = load_all_faces(&ctx.conn).await?;
+            let target_name = metas
+                .iter()
+                .find(|m| m.cluster_id == dst_raw && !m.person_name.trim().is_empty())
+                .map(|m| m.person_name.clone())
+                .unwrap_or_default();
+            let esc_name = escape_sql_str(&target_name);
+
+            let table = ensure_table(&ctx.conn, FACES_TABLE, faces_schema(FACE_EMBEDDING_DIM)).await?;
+            table
+                .update()
+                .only_if(format!("cluster_id = '{src}'"))
+                .column("cluster_id", format!("'{dst}'"))
+                .column("person_name", format!("'{esc_name}'"))
+                .execute()
+                .await
+                .map_err(|e| format!("Failed merging people clusters: {e}"))?;
+            Ok::<(), String>(())
+        })?;
+
+        Ok(json!({ "merged": true }))
+    })
 }
 
 #[cfg(test)]
@@ -1287,6 +2489,262 @@ mod tests {
         let cmp_res = take_json(lancedb_compact(handle));
         assert_eq!(cmp_res["ok"], true, "compact failed: {cmp_res}");
         assert!(cmp_res["data"]["storage_bytes"].as_u64().unwrap() > 0);
+
+        assert_eq!(take_json(lancedb_close(handle))["ok"], true);
+        let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn clip_batch_preprocessor_validates_tensor_and_handles_corrupt_bytes() {
+        use std::io::Cursor;
+
+        let solid = image::RgbImage::from_pixel(32, 48, image::Rgb([255, 0, 128]));
+        let mut png_bytes = Vec::new();
+        solid
+            .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .unwrap();
+        let corrupt_bytes = b"not a valid image";
+
+        let mut combined = Vec::with_capacity(png_bytes.len() + corrupt_bytes.len());
+        let off0 = 0i32;
+        let len0 = png_bytes.len() as i32;
+        combined.extend_from_slice(&png_bytes);
+        let off1 = combined.len() as i32;
+        let len1 = corrupt_bytes.len() as i32;
+        combined.extend_from_slice(corrupt_bytes);
+
+        let offsets = [off0, off1];
+        let lengths = [len0, len1];
+        let mut out_tensors = vec![0.0f32; 2 * CLIP_TENSOR_LEN];
+        let mut out_valid = [0u8; 2];
+
+        let valid_count = lancedb_preprocess_clip_batch(
+            combined.as_ptr(),
+            offsets.as_ptr(),
+            lengths.as_ptr(),
+            2,
+            out_tensors.as_mut_ptr(),
+            out_valid.as_mut_ptr(),
+        );
+
+        assert_eq!(valid_count, 1);
+        assert_eq!(out_valid, [1, 0]);
+
+        let expected_r = (1.0f32 - CLIP_MEAN[0]) / CLIP_STD[0];
+        let expected_g = (0.0f32 - CLIP_MEAN[1]) / CLIP_STD[1];
+        let expected_b = (128.0f32 / 255.0f32 - CLIP_MEAN[2]) / CLIP_STD[2];
+
+        assert!((out_tensors[0] - expected_r).abs() < 1e-4);
+        assert!((out_tensors[CLIP_PLANE_LEN] - expected_g).abs() < 1e-4);
+        assert!((out_tensors[2 * CLIP_PLANE_LEN] - expected_b).abs() < 1e-4);
+    }
+
+    #[test]
+    fn phase2_insights_ocr_duplicates_and_faces_lifecycle() {
+        use std::io::Cursor;
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "lumina_phase2_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let dir_c = CString::new(temp_dir.to_string_lossy().as_ref()).unwrap();
+        let handle = take_json(lancedb_open(dir_c.as_ptr()))["data"]["handle"]
+            .as_i64()
+            .unwrap();
+
+        // 1. Analyze clip batch metrics
+        let warm = image::RgbImage::from_pixel(32, 32, image::Rgb([230, 120, 40]));
+        let mut png_bytes = Vec::new();
+        warm.write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .unwrap();
+        let offsets = [0i32];
+        let lengths = [png_bytes.len() as i32];
+        let mut tensor = vec![0.0f32; CLIP_TENSOR_LEN];
+        let mut valid = [0u8; 1];
+        let ana = take_json(lancedb_analyze_clip_batch(
+            png_bytes.as_ptr(),
+            offsets.as_ptr(),
+            lengths.as_ptr(),
+            1,
+            tensor.as_mut_ptr(),
+            valid.as_mut_ptr(),
+        ));
+        assert_eq!(ana["ok"], true);
+        assert_eq!(ana["data"]["valid_count"], 1);
+        assert_eq!(valid[0], 1);
+        assert!(ana["data"]["metrics"][0]["color_bucket"].is_string());
+
+        // 2. Insights + OCR search
+        let insights = vec![PhotoInsightMeta {
+            media_id: "doc1".into(),
+            ocr_text: "WiFi Password LuminaGuest2026 Invoice 450".into(),
+            blur_score: 0.85,
+            aesthetic_score: 0.62,
+            dominant_color: 0xFFE8C58E,
+            color_bucket: "Warm".into(),
+            mood_tag: "Minimalist".into(),
+            auto_tags_json: r#"["Minimalist","Document"]"#.into(),
+            is_screenshot: true,
+            updated_at: 1000,
+        }];
+        let ins_c = CString::new(serde_json::to_string(&insights).unwrap()).unwrap();
+        assert_eq!(
+            take_json(lancedb_upsert_photo_insights(handle, ins_c.as_ptr()))["ok"],
+            true
+        );
+        let ocr_q = CString::new("wifi 450").unwrap();
+        let ocr_res = take_json(lancedb_search_ocr(handle, ocr_q.as_ptr(), 10));
+        assert_eq!(ocr_res["ok"], true);
+        assert_eq!(ocr_res["data"][0]["media_id"], "doc1");
+
+        // 3. Duplicate finder (d1 and d2 nearly identical on axis 0)
+        let dup_photos = vec![
+            PhotoMeta {
+                media_id: "d1".into(),
+                title: "a.jpg".into(),
+                album_name: "Cam".into(),
+                width: 100,
+                height: 100,
+                created_at: 1,
+                modified_at: 1,
+                smart_folder_id: "scenery".into(),
+                smart_score: 0.8,
+                is_manual_folder: false,
+                is_favorite: false,
+            },
+            PhotoMeta {
+                media_id: "d2".into(),
+                title: "b.jpg".into(),
+                album_name: "Cam".into(),
+                width: 100,
+                height: 100,
+                created_at: 2,
+                modified_at: 2,
+                smart_folder_id: "scenery".into(),
+                smart_score: 0.8,
+                is_manual_folder: false,
+                is_favorite: false,
+            },
+            PhotoMeta {
+                media_id: "d3".into(),
+                title: "c.jpg".into(),
+                album_name: "Cam".into(),
+                width: 100,
+                height: 100,
+                created_at: 3,
+                modified_at: 3,
+                smart_folder_id: "scenery".into(),
+                smart_score: 0.8,
+                is_manual_folder: false,
+                is_favorite: false,
+            },
+        ];
+        let mut p_vecs = unit_vec(0);
+        p_vecs.extend(unit_vec(0));
+        p_vecs.extend(unit_vec(10));
+        let p_json = CString::new(serde_json::to_string(&dup_photos).unwrap()).unwrap();
+        assert_eq!(
+            take_json(lancedb_upsert_photos(
+                handle,
+                p_json.as_ptr(),
+                p_vecs.as_ptr(),
+                3,
+                EMBEDDING_DIM
+            ))["ok"],
+            true
+        );
+        let dup_res = take_json(lancedb_find_duplicates(handle, 0.95, 20));
+        assert_eq!(dup_res["ok"], true);
+        let groups = dup_res["data"].as_array().unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0]["media_ids"].as_array().unwrap().len(), 2);
+
+        // 4. Faces upsert -> cluster -> rename -> merge
+        let face_unit = |axis: usize| -> Vec<f32> {
+            let mut v = vec![0.0f32; FACE_EMBEDDING_DIM as usize];
+            v[axis] = 1.0;
+            v
+        };
+        let faces = vec![
+            FaceMeta {
+                face_id: "f1".into(),
+                media_id: "d1".into(),
+                bbox_x: 0.1,
+                bbox_y: 0.1,
+                bbox_w: 0.3,
+                bbox_h: 0.3,
+                confidence: 0.98,
+                cluster_id: String::new(),
+                person_name: String::new(),
+            },
+            FaceMeta {
+                face_id: "f2".into(),
+                media_id: "d2".into(),
+                bbox_x: 0.2,
+                bbox_y: 0.2,
+                bbox_w: 0.3,
+                bbox_h: 0.3,
+                confidence: 0.90,
+                cluster_id: String::new(),
+                person_name: String::new(),
+            },
+            FaceMeta {
+                face_id: "f3".into(),
+                media_id: "d3".into(),
+                bbox_x: 0.2,
+                bbox_y: 0.2,
+                bbox_w: 0.3,
+                bbox_h: 0.3,
+                confidence: 0.95,
+                cluster_id: String::new(),
+                person_name: String::new(),
+            },
+        ];
+        let mut f_vecs = face_unit(0);
+        f_vecs.extend(face_unit(0));
+        f_vecs.extend(face_unit(5));
+        let f_json = CString::new(serde_json::to_string(&faces).unwrap()).unwrap();
+        assert_eq!(
+            take_json(lancedb_upsert_faces(
+                handle,
+                f_json.as_ptr(),
+                f_vecs.as_ptr(),
+                3,
+                FACE_EMBEDDING_DIM
+            ))["ok"],
+            true
+        );
+
+        let cl_res = take_json(lancedb_cluster_faces(handle, 0.45));
+        assert_eq!(cl_res["ok"], true);
+        assert_eq!(cl_res["data"]["clusters"], 2);
+
+        let people_res = take_json(lancedb_list_people(handle));
+        let ppl = people_res["data"].as_array().unwrap();
+        assert_eq!(ppl.len(), 2);
+        let c0 = ppl[0]["cluster_id"].as_str().unwrap();
+        let c1 = ppl[1]["cluster_id"].as_str().unwrap();
+
+        let c0_c = CString::new(c0).unwrap();
+        let name_c = CString::new("Alex").unwrap();
+        assert_eq!(
+            take_json(lancedb_rename_person(handle, c0_c.as_ptr(), name_c.as_ptr()))["ok"],
+            true
+        );
+
+        let c1_c = CString::new(c1).unwrap();
+        assert_eq!(
+            take_json(lancedb_merge_people(handle, c1_c.as_ptr(), c0_c.as_ptr()))["ok"],
+            true
+        );
+        let people_after = take_json(lancedb_list_people(handle));
+        let ppl_after = people_after["data"].as_array().unwrap();
+        assert_eq!(ppl_after.len(), 1);
+        assert_eq!(ppl_after[0]["person_name"], "Alex");
+        assert_eq!(ppl_after[0]["photo_count"], 3);
 
         assert_eq!(take_json(lancedb_close(handle))["ok"], true);
         let _ = std::fs::remove_dir_all(temp_dir);

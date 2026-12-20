@@ -1,6 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import '../data/ai/clip_insights_classifier.dart';
+import '../data/ai/face_onnx_engine.dart';
+import '../data/ai/ocr_service.dart';
 import '../data/clip/clip_onnx_engine.dart';
 import '../data/lancedb/lancedb_repository.dart';
 import '../data/media/media_gallery_service.dart';
@@ -19,7 +22,7 @@ final wallpaperServiceProvider = Provider<WallpaperService>(
 );
 
 final clipEngineProvider = Provider<ClipOnnxEngine>((ref) {
-  final engine = ClipOnnxEngine();
+  final engine = ClipOnnxEngine(nativeRepo: ref.read(lanceDbRepoProvider));
   ref.onDispose(() => engine.dispose());
   return engine;
 });
@@ -28,6 +31,22 @@ final lanceDbRepoProvider = Provider<LanceDbRepository>((ref) {
   final repo = LanceDbRepository();
   ref.onDispose(() => repo.close());
   return repo;
+});
+
+final clipInsightsClassifierProvider = Provider<ClipInsightsClassifier>(
+  (ref) => ClipInsightsClassifier(ref.read(clipEngineProvider)),
+);
+
+final ocrServiceProvider = Provider<OcrService>((ref) {
+  final svc = OcrService();
+  ref.onDispose(() => svc.dispose());
+  return svc;
+});
+
+final faceEngineProvider = Provider<FaceOnnxEngine>((ref) {
+  final engine = FaceOnnxEngine();
+  ref.onDispose(() => engine.dispose());
+  return engine;
 });
 
 class ThemeModeNotifier extends Notifier<ThemeMode> {

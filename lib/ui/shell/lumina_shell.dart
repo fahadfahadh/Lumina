@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../../core/performance/ui_interaction_gate.dart';
 import '../../core/theme/lumina_theme.dart';
 import '../../core/theme/lumina_tokens.dart';
 import '../../data/media/media_gallery_service.dart';
@@ -20,10 +21,19 @@ class LuminaShell extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final p = context.lumina;
     final activeTab = ref.watch(activeTabProvider);
-    final indexing = ref.watch(indexingProvider);
-    final gallery = ref.watch(galleryProvider);
-    final showIndexing = indexing.isActive ||
-        (indexing.phase == IndexingPhase.paused && indexing.total > 0);
+    final (showIndexing, isMinimized) = ref.watch(
+      indexingProvider.select(
+        (idx) => (
+          idx.isActive || (idx.phase == IndexingPhase.paused && idx.total > 0),
+          idx.isMinimized,
+        ),
+      ),
+    );
+    final isLimited = ref.watch(
+      galleryProvider.select(
+        (g) => g.permission == GalleryPermissionAccess.limited,
+      ),
+    );
     final bottomInset = MediaQuery.of(context).padding.bottom;
 
     return Scaffold(
@@ -34,7 +44,7 @@ class LuminaShell extends ConsumerWidget {
           children: [
             Column(
               children: [
-                if (gallery.permission == GalleryPermissionAccess.limited)
+                if (isLimited)
                   Padding(
                     padding: const EdgeInsets.fromLTRB(16, 6, 16, 4),
                     child: InkWell(
@@ -91,16 +101,14 @@ class LuminaShell extends ConsumerWidget {
             ),
 
             // Minimized top floating pill or expanded bottom glass indexing card
-            if (showIndexing && indexing.isMinimized)
+            if (showIndexing && isMinimized)
               Positioned(
-                top: gallery.permission == GalleryPermissionAccess.limited
-                    ? 52
-                    : 8,
+                top: isLimited ? 52 : 8,
                 left: 0,
                 right: 0,
                 child: const LuminaIndexingCard(),
               ),
-            if (showIndexing && !indexing.isMinimized)
+            if (showIndexing && !isMinimized)
               Positioned(
                 left: 0,
                 right: 0,
@@ -124,28 +132,40 @@ class LuminaShell extends ConsumerWidget {
                       activeIcon: Icons.photo_rounded,
                       label: 'Timeline',
                       active: activeTab == 0,
-                      onTap: () => ref.read(activeTabProvider.notifier).setTab(0),
+                      onTap: () {
+                        UiInteractionGate.instance.notifyInteraction();
+                        ref.read(activeTabProvider.notifier).setTab(0);
+                      },
                     ),
                     _DockItem(
                       icon: Icons.folder_outlined,
                       activeIcon: Icons.folder_special_rounded,
                       label: 'Folders',
                       active: activeTab == 1,
-                      onTap: () => ref.read(activeTabProvider.notifier).setTab(1),
+                      onTap: () {
+                        UiInteractionGate.instance.notifyInteraction();
+                        ref.read(activeTabProvider.notifier).setTab(1);
+                      },
                     ),
                     _DockItem(
                       icon: Icons.auto_awesome_outlined,
                       activeIcon: Icons.auto_awesome_rounded,
                       label: 'AI Search',
                       active: activeTab == 2,
-                      onTap: () => ref.read(activeTabProvider.notifier).setTab(2),
+                      onTap: () {
+                        UiInteractionGate.instance.notifyInteraction();
+                        ref.read(activeTabProvider.notifier).setTab(2);
+                      },
                     ),
                     _DockItem(
                       icon: Icons.tune_outlined,
                       activeIcon: Icons.tune_rounded,
                       label: 'Studio',
                       active: activeTab == 3,
-                      onTap: () => ref.read(activeTabProvider.notifier).setTab(3),
+                      onTap: () {
+                        UiInteractionGate.instance.notifyInteraction();
+                        ref.read(activeTabProvider.notifier).setTab(3);
+                      },
                     ),
                   ],
                 ),

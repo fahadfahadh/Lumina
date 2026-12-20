@@ -1,14 +1,17 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../../core/performance/ui_interaction_gate.dart';
 import '../../core/theme/lumina_theme.dart';
 import '../../core/theme/lumina_tokens.dart';
 import '../../core/widgets/media_thumbnail.dart';
 import '../../data/lancedb/lancedb_repository.dart';
 import '../../state/app_providers.dart';
 import '../../state/gallery_notifier.dart';
+import '../../state/insights_notifier.dart';
 import '../../state/smart_folders_notifier.dart';
 import '../folders/move_to_folder_sheet.dart';
+import '../memories/memory_story_screen.dart';
 import '../viewer/photo_viewer_screen.dart';
 
 class TimelineScreen extends ConsumerStatefulWidget {
@@ -51,6 +54,9 @@ class _TimelineScreenState extends ConsumerState<TimelineScreen> {
     final cols = ref.watch(gridColumnsProvider);
     final assets = gallery.sortedVisibleAssets;
     final groups = gallery.dateGroups;
+    // Watch insights map so Memories carousel appears/updates reactively
+    ref.watch(insightsProvider.select((s) => s.byId));
+    final memories = ref.read(insightsProvider.notifier).buildMemories(gallery);
 
     return Stack(
       children: [
@@ -78,7 +84,18 @@ class _TimelineScreenState extends ConsumerState<TimelineScreen> {
               interactive: true,
               thickness: 6,
               radius: const Radius.circular(8),
-              child: CustomScrollView(
+              child: NotificationListener<ScrollNotification>(
+                onNotification: (notification) {
+                  if (notification is ScrollStartNotification) {
+                    UiInteractionGate.instance.setScrolling(true);
+                  } else if (notification is ScrollUpdateNotification) {
+                    UiInteractionGate.instance.notifyInteraction();
+                  } else if (notification is ScrollEndNotification) {
+                    UiInteractionGate.instance.setScrolling(false);
+                  }
+                  return false;
+                },
+                child: CustomScrollView(
                 controller: _scrollController,
                 physics: const BouncingScrollPhysics(
                   parent: AlwaysScrollableScrollPhysics(),
@@ -259,6 +276,107 @@ class _TimelineScreenState extends ConsumerState<TimelineScreen> {
                       ),
                     ),
                   ),
+                  if (memories.isNotEmpty &&
+                      gallery.selectedAlbumId == null &&
+                      !gallery.favoritesOnly &&
+                      !_isSelecting)
+                    SliverToBoxAdapter(
+                      child: SizedBox(
+                        height: 112,
+                        child: ListView.separated(
+                          padding: const EdgeInsets.fromLTRB(16, 10, 16, 2),
+                          scrollDirection: Axis.horizontal,
+                          itemCount: memories.length,
+                          separatorBuilder: (_, _) => const SizedBox(width: 10),
+                          itemBuilder: (context, idx) {
+                            final mem = memories[idx];
+                            final accent = Color(mem.accentHex);
+                            return GestureDetector(
+                              onTap: () {
+                                HapticFeedback.selectionClick();
+                                Navigator.of(context).push(
+                                  MaterialPageRoute(
+                                    builder: (_) =>
+                                        MemoryStoryScreen(memory: mem),
+                                  ),
+                                );
+                              },
+                              child: Container(
+                                width: 146,
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(18),
+                                  border: Border.all(
+                                    color: accent.withValues(alpha: 0.45),
+                                  ),
+                                ),
+                                child: ClipRRect(
+                                  borderRadius: BorderRadius.circular(17),
+                                  child: Stack(
+                                    fit: StackFit.expand,
+                                    children: [
+                                      MediaThumbnail(
+                                        asset: mem.coverAsset,
+                                        sizePx: 260,
+                                      ),
+                                      const DecoratedBox(
+                                        decoration: BoxDecoration(
+                                          gradient: LinearGradient(
+                                            begin: Alignment.topCenter,
+                                            end: Alignment.bottomCenter,
+                                            colors: [
+                                              Color(0x11000000),
+                                              Color(0xCC0A0B10),
+                                            ],
+                                          ),
+                                        ),
+                                      ),
+                                      Positioned(
+                                        top: 7,
+                                        left: 8,
+                                        child: Icon(
+                                          Icons.auto_awesome_rounded,
+                                          size: 14,
+                                          color: accent,
+                                        ),
+                                      ),
+                                      Positioned(
+                                        left: 10,
+                                        right: 8,
+                                        bottom: 8,
+                                        child: Column(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.start,
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            Text(
+                                              mem.title,
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: const TextStyle(
+                                                color: Colors.white,
+                                                fontSize: 12.5,
+                                                fontWeight: FontWeight.w700,
+                                              ),
+                                            ),
+                                            Text(
+                                              '${mem.assets.length} highlights',
+                                              style: const TextStyle(
+                                                color: Colors.white70,
+                                                fontSize: 10,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                      ),
+                    ),
                   if (gallery.isLoading && assets.isEmpty)
                     const SliverFillRemaining(
                       child: Center(child: CircularProgressIndicator()),
@@ -418,6 +536,7 @@ class _TimelineScreenState extends ConsumerState<TimelineScreen> {
                               );
                             },
                             childCount: group.items.length,
+                            addAutomaticKeepAlives: false,
                           ),
                           gridDelegate:
                               SliverGridDelegateWithFixedCrossAxisCount(
@@ -431,6 +550,7 @@ class _TimelineScreenState extends ConsumerState<TimelineScreen> {
                     const SliverToBoxAdapter(child: SizedBox(height: 125)),
                   ],
                 ],
+              ),
               ),
             ),
           ),

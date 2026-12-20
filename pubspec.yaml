@@ -20,6 +20,7 @@ dependencies:
   share_plus: ^13.3.1
   intl: ^0.20.3
   ffi: ^2.2.0
+  google_mlkit_text_recognition: ^1.0.3
 
 dev_dependencies:
   flutter_test:
@@ -40,6 +41,8 @@ flutter:
   assets:
     - assets/models/vision_model_quantized.onnx
     - assets/models/text_model_quantized.onnx
+    - assets/models/face_detection_yunet_2023mar.onnx
+    - assets/models/face_recognition_sface_2021dec_int8bq.onnx
     - assets/tokenizer/vocab.json
     - assets/tokenizer/merges.txt
     - assets/branding/lumina_icon.png

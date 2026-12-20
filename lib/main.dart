@@ -40,13 +40,21 @@ class LuminaApp extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final themeMode = ref.watch(themeModeProvider);
-    final gallery = ref.watch(galleryProvider);
+    final (permission, isSplash) = ref.watch(
+      galleryProvider.select(
+        (g) => (
+          g.permission,
+          g.permission == GalleryPermissionAccess.unknown && g.isLoading,
+        ),
+      ),
+    );
+    final hasAccess = permission == GalleryPermissionAccess.authorized ||
+        permission == GalleryPermissionAccess.limited;
 
     Widget home;
-    if (gallery.permission == GalleryPermissionAccess.unknown &&
-        gallery.isLoading) {
+    if (isSplash) {
       home = const _SplashScaffold();
-    } else if (!gallery.hasAccess) {
+    } else if (!hasAccess) {
       home = const PermissionOnboardingScreen();
     } else {
       home = const LuminaShell();
